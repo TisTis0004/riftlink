@@ -4,10 +4,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LcuDiscoveryWatcher,
+  buildUnifiedPowerShellScript,
   discoverLcuCredentials,
+  discoverLcuDiagnostics,
   parseLeagueUxCommandLine,
   parseLockfileContent,
   parsePowerShellCimOutput,
+  parsePowerShellDiscoveryOutput,
   parseRiotClientInstallsJson,
   parseRiotProductSettingsYaml,
   parseWmicCsvOutput,
@@ -543,6 +546,197 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
       expect(maxConcurrentCalls).toBe(1);
       // 1 PowerShell + 1 WMIC from the single non-overlapping poll
       expect(totalCalls).toBe(2);
+    });
+  });
+
+  describe("Unified Windows discovery edge cases (Vanguard EBUSY, stale lockfiles, Registry, Admin ACL, PATH fallback)", () => {
+    it("reads EBUSY-locked C:\\Riot Games\\League of Legends\\lockfile via unified PowerShell shared-read even when Vanguard hides CommandLine and ExecutablePath", async () => {
+      const ebusyFs: FsAdapter = {
+        existsSync: (p: string) =>
+          p.toLowerCase() === "c:\\riot games\\league of legends\\lockfile",
+        readFileSync: () => {
+          const err = new Error("EBUSY: resource busy or locked") as NodeJS.ErrnoException;
+          err.code = "EBUSY";
+          throw err;
+        },
+      };
+
+      const commandRunner: CommandRunner = vi.fn(async (cmd, args) => {
+        if (cmd === "powershell.exe") {
+          // Verify unified script includes UTF-8 encoding, Registry scan, and C: default lockfile seed
+          const script = args[args.length - 1] ?? "";
+          expect(script).toContain("OutputEncoding");
+          expect(script).toContain("C:\\Riot Games\\League of Legends\\lockfile");
+          expect(script).toContain("Riot Game league_of_legends*");
+
+          return {
+            stdout: JSON.stringify({
+              Processes: [
+                {
+                  ProcessId: 18442,
+                  Name: "LeagueClientUx.exe",
+                  ExecutablePath: null,
+                  CommandLine: null,
+                  LockfileContent: null,
+                },
+              ],
+              Lockfiles: [
+                {
+                  Path: "C:\\Riot Games\\League of Legends\\lockfile",
+                  Content: "LeagueClient:18442:59876:VanguardSharedTok_99:https",
+                },
+              ],
+              LeagueRunning: true,
+              AccessDenied: false,
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 1 };
+      });
+
+      const diag = await discoverLcuDiagnostics({
+        platform: "win32",
+        fsAdapter: ebusyFs,
+        commandRunner,
+      });
+
+      expect(diag.credentials).toEqual({
+        pid: 18442,
+        port: 59876,
+        password: "VanguardSharedTok_99",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "C:\\Riot Games\\League of Legends",
+      });
+      expect(diag.leagueProcessRunning).toBe(true);
+      expect(diag.accessDenied).toBe(false);
+      expect(diag.hint).toBeNull();
+      expect(commandRunner).toHaveBeenCalledTimes(1);
+    });
+
+    it("skips stale dead-port lockfile on C: and connects to active League client on D: via verifyPort", async () => {
+      const fsAdapter = createMemoryFs({
+        "C:\\Riot Games\\League of Legends\\lockfile":
+          "LeagueClient:1111:51111:StaleDeadToken:https",
+        "D:\\Games\\League of Legends\\lockfile":
+          "LeagueClient:2222:62222:LiveActiveToken:https",
+      });
+
+      const verifyPort = vi.fn(async (port: number) => port === 62222);
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        fsAdapter,
+        verifyPort,
+        commandRunner: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
+      });
+
+      expect(creds).toEqual({
+        pid: 2222,
+        port: 62222,
+        password: "LiveActiveToken",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "D:\\Games\\League of Legends",
+      });
+      expect(verifyPort).toHaveBeenCalledWith(51111);
+      expect(verifyPort).toHaveBeenCalledWith(62222);
+    });
+
+    it("surfaces actionable Administrator hint when League is running and lockfile access is denied", async () => {
+      const commandRunner: CommandRunner = vi.fn(async (cmd) => {
+        if (cmd === "powershell.exe") {
+          return {
+            stdout: JSON.stringify({
+              Processes: [{ ProcessId: 7711, Name: "LeagueClientUx.exe" }],
+              Lockfiles: [],
+              LeagueRunning: true,
+              AccessDenied: true,
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 1 };
+      });
+
+      const diag = await discoverLcuDiagnostics({
+        platform: "win32",
+        fsAdapter: createMemoryFs({}),
+        commandRunner,
+      });
+
+      expect(diag.credentials).toBeNull();
+      expect(diag.leagueProcessRunning).toBe(true);
+      expect(diag.accessDenied).toBe(true);
+      expect(diag.hint).toContain("Administrator");
+    });
+
+    it("falls back to full System32 WindowsPowerShell path when bare powershell.exe fails with ENOENT", async () => {
+      const calledCommands: string[] = [];
+      const commandRunner: CommandRunner = vi.fn(async (cmd) => {
+        calledCommands.push(cmd);
+        if (cmd === "powershell.exe") {
+          return { stdout: "", stderr: "spawn powershell.exe ENOENT", exitCode: 1 };
+        }
+        if (cmd.toLowerCase().endsWith("\\system32\\windowspowershell\\v1.0\\powershell.exe")) {
+          return {
+            stdout: JSON.stringify({
+              Processes: [],
+              Lockfiles: [
+                {
+                  Path: "X:\\CustomSSD\\LoL\\lockfile",
+                  Content: "LeagueClient:9090:57444:FullPathPsTok:https",
+                },
+              ],
+              LeagueRunning: true,
+              AccessDenied: false,
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 1 };
+      });
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        fsAdapter: createMemoryFs({}),
+        commandRunner,
+        env: { SystemRoot: "C:\\Windows" },
+      });
+
+      expect(creds).toEqual({
+        pid: 9090,
+        port: 57444,
+        password: "FullPathPsTok",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "X:\\CustomSSD\\LoL",
+      });
+      expect(calledCommands).toEqual([
+        "powershell.exe",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      ]);
+    });
+
+    it("parses unified PowerShell JSON and safely escapes single quotes in seed paths", () => {
+      const script = buildUnifiedPowerShellScript(["D:\\O'Connor Games\\League of Legends\\lockfile"]);
+      expect(script).toContain("D:\\O''Connor Games\\League of Legends\\lockfile");
+
+      const parsed = parsePowerShellDiscoveryOutput(
+        JSON.stringify({
+          Processes: { ProcessId: 123, Name: "LeagueClientUx.exe" },
+          Lockfiles: { Path: "C:\\Riot Games\\League of Legends\\lockfile", Content: "LeagueClient:123:55555:Tok:https" },
+          LeagueRunning: true,
+          AccessDenied: false,
+        })
+      );
+      expect(parsed.processes).toHaveLength(1);
+      expect(parsed.lockfiles).toHaveLength(1);
+      expect(parsed.leagueProcessRunning).toBe(true);
     });
   });
 });

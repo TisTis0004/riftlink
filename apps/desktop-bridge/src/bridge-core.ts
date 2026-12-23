@@ -40,7 +40,10 @@ import {
   type DesktopIntegrationSettings,
   type PairedDeviceSummary,
 } from "./dashboard-ui.js";
-import { LcuDiscoveryWatcher } from "./discovery.js";
+import {
+  LcuDiscoveryWatcher,
+  type DiscoveryDiagnostics,
+} from "./discovery.js";
 import {
   EMOTE_SLOT_TO_LOADOUT_KEY,
   LcuClient,
@@ -133,6 +136,8 @@ interface EncryptedReplyTarget {
 const DEFAULT_LAN_PORT = 47820;
 const DEFAULT_AUTO_ACCEPT_DELAY_MS = 1500;
 const DEFAULT_LOGIN_READINESS_INTERVAL_MS = 2500;
+const REST_FALLBACK_POLL_INTERVAL_MS = 2000;
+const ON_DEMAND_DISCOVERY_COOLDOWN_MS = 1500;
 const MAX_HTTP_BODY_BYTES = 1024 * 1024; // 1 MiB
 const RELAY_RECONNECT_BASE_MS = 1000;
 const RELAY_RECONNECT_MAX_MS = 15_000;
@@ -639,6 +644,10 @@ export class DesktopBridge extends EventEmitter {
   private discoveryWatcher: LcuDiscoveryWatcher | null = null;
   private lcuClient: LcuClient | null = null;
   private lcuCredentials: LcuCredentials | null = null;
+  private lcuStatusHint: string | null = null;
+  private connectingLcuPromise: Promise<void> | null = null;
+  private forceRediscoverPromise: Promise<boolean> | null = null;
+  private lastForceRediscoverAt = 0;
   private lastGameflowPhase = "None";
   private lastSummonerName: string | null = null;
 
@@ -664,6 +673,7 @@ export class DesktopBridge extends EventEmitter {
   private autoAcceptTimer: ReturnType<typeof setTimeout> | null = null;
   private autoAcceptFiredForCurrentPopup = false;
   private loginReadinessTimer: ReturnType<typeof setInterval> | null = null;
+  private restFallbackTimer: ReturnType<typeof setInterval> | null = null;
 
   private started = false;
   private stopped = false;
@@ -1115,6 +1125,16 @@ export class DesktopBridge extends EventEmitter {
       return;
     }
 
+    if (method === "POST" && urlPath === "/api/lcu/reconnect") {
+      const lcuConnected = await this.forceRediscoverLcu();
+      sendJson(res, 200, {
+        ok: true,
+        lcuConnected,
+        status: this.getStatus(),
+      });
+      return;
+    }
+
     if (method === "POST" && urlPath === "/api/mock/toggle") {
       const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
       const enable = typeof body.enable === "boolean" ? body.enable : undefined;
@@ -1400,6 +1420,9 @@ export class DesktopBridge extends EventEmitter {
       ...(this.lcuCredentials?.source
         ? { lcuDiscoverySource: this.lcuCredentials.source }
         : {}),
+      ...(!this.isLcuConnected() && this.lcuStatusHint
+        ? { lcuStatusHint: this.lcuStatusHint }
+        : {}),
     });
   }
 
@@ -1475,6 +1498,10 @@ export class DesktopBridge extends EventEmitter {
         this.persistConfig();
         target.markAuthenticated(deviceId, deviceName);
 
+        if (!this.isMockLcu && !this.isLcuConnected()) {
+          await this.ensureLcuCheckedRecently();
+        }
+
         const snapshot = await this.getFullStateSnapshot();
         target.send({
           kind: "auth.ok",
@@ -1539,6 +1566,9 @@ export class DesktopBridge extends EventEmitter {
     switch (method) {
       // ---- Sync & Bridge ----
       case "sync.fullState":
+        if (!this.isMockLcu && !this.isLcuConnected()) {
+          await this.ensureLcuCheckedRecently();
+        }
         return this.getFullStateSnapshot();
 
       case "settings.setAutoAccept": {
@@ -1565,14 +1595,7 @@ export class DesktopBridge extends EventEmitter {
       }
 
       case "bridge.reconnectLcu": {
-        if (this.isMockLcu && this.mockLcu) {
-          await this.connectLcuClient(this.mockLcu.getCredentials());
-        } else if (this.discoveryWatcher) {
-          const found = await this.discoveryWatcher.pollOnce();
-          if (found) {
-            await this.connectLcuClient(found);
-          }
-        }
+        await this.forceRediscoverLcu();
         return { lcuConnected: this.isLcuConnected() };
       }
 
@@ -2230,6 +2253,109 @@ export class DesktopBridge extends EventEmitter {
     }
   }
 
+  private clearRestFallbackTimer(): void {
+    if (this.restFallbackTimer) {
+      clearInterval(this.restFallbackTimer);
+      this.restFallbackTimer = null;
+    }
+  }
+
+  private startRestFallbackPolling(client: LcuClient): void {
+    this.clearRestFallbackTimer();
+    if (
+      this.stopped ||
+      this.lcuClient !== client ||
+      !client.isRestOnly()
+    ) {
+      return;
+    }
+
+    let inFlight = false;
+    let lastFingerprint = "";
+
+    const timer = setInterval(() => {
+      if (this.stopped || this.lcuClient !== client || !client.isConnected()) {
+        this.clearRestFallbackTimer();
+        return;
+      }
+      if (client.isWsConnected()) {
+        this.clearRestFallbackTimer();
+        return;
+      }
+      if (inFlight) return;
+      inFlight = true;
+
+      void (async () => {
+        const alive = await client.probeRestReachable();
+        if (this.stopped || this.lcuClient !== client) return;
+        if (!alive) {
+          this.disconnectLcuClient();
+          this.discoveryWatcher?.clearCurrent();
+          this.broadcastBridgeStatus();
+          return;
+        }
+
+        const [phase, summoner, readyCheck] = await Promise.all([
+          client.getGameflowPhase().catch(() => this.lastGameflowPhase),
+          client.getCurrentSummoner().catch(() => null),
+          client.getReadyCheck().catch(() => null),
+        ]);
+        if (this.stopped || this.lcuClient !== client) return;
+
+        const nextName = summoner
+          ? summoner.gameName
+            ? `${summoner.gameName}${summoner.tagLine ? `#${summoner.tagLine}` : ""}`
+            : summoner.displayName
+          : this.lastSummonerName;
+
+        const phaseChanged = phase !== this.lastGameflowPhase;
+        const nameChanged = nextName !== this.lastSummonerName;
+        this.lastGameflowPhase = phase;
+        if (nextName) {
+          this.lastSummonerName = nextName;
+        }
+
+        if (readyCheck) {
+          this.evaluateAutoAccept({
+            uri: "/lol-matchmaking/v1/ready-check",
+            eventType: "Update",
+            data: readyCheck,
+          });
+        } else if (phase !== "ReadyCheck") {
+          this.autoAcceptFiredForCurrentPopup = false;
+          this.clearAutoAcceptTimer();
+        }
+
+        const fingerprint = JSON.stringify({
+          phase,
+          nextName,
+          rcState: readyCheck?.state ?? null,
+          rcResp: readyCheck?.playerResponse ?? null,
+        });
+
+        const activePhase =
+          phase === "Lobby" ||
+          phase === "Matchmaking" ||
+          phase === "ReadyCheck" ||
+          phase === "ChampSelect";
+
+        if (phaseChanged || nameChanged || fingerprint !== lastFingerprint || activePhase) {
+          lastFingerprint = fingerprint;
+          await this.pushFullSnapshotToPeers();
+        }
+      })()
+        .catch(() => {
+          // Non-fatal REST fallback poll error
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, REST_FALLBACK_POLL_INTERVAL_MS);
+
+    timer.unref?.();
+    this.restFallbackTimer = timer;
+  }
+
   private startLoginReadinessPolling(client: LcuClient): void {
     this.clearLoginReadinessTimer();
     if (
@@ -2316,6 +2442,12 @@ export class DesktopBridge extends EventEmitter {
   private async handleLcuBecameConnected(client: LcuClient): Promise<void> {
     if (this.stopped || this.lcuClient !== client || !client.isConnected()) {
       return;
+    }
+    this.lcuStatusHint = null;
+    if (client.isRestOnly()) {
+      this.startRestFallbackPolling(client);
+    } else {
+      this.clearRestFallbackTimer();
     }
     await this.refreshCachedLcuMeta(client);
     if (this.stopped || this.lcuClient !== client || !client.isConnected()) {
@@ -2417,6 +2549,7 @@ export class DesktopBridge extends EventEmitter {
   private disconnectLcuClient(): void {
     this.clearAutoAcceptTimer();
     this.clearLoginReadinessTimer();
+    this.clearRestFallbackTimer();
     this.autoAcceptFiredForCurrentPopup = false;
 
     if (this.lcuClient) {
@@ -2431,45 +2564,63 @@ export class DesktopBridge extends EventEmitter {
   }
 
   private async connectLcuClient(credentials: LcuCredentials): Promise<void> {
-    this.disconnectLcuClient();
+    const run = (async () => {
+      this.disconnectLcuClient();
 
-    const client = new LcuClient(credentials);
-    this.lcuClient = client;
-    this.lcuCredentials = { ...credentials };
+      const client = new LcuClient(credentials);
+      this.lcuClient = client;
+      this.lcuCredentials = { ...credentials };
 
-    let initialSyncPromise: Promise<void> | null = null;
+      let initialSyncPromise: Promise<void> | null = null;
 
-    client.on("event", (payload: WampEventPayload) => {
-      if (this.lcuClient !== client) return;
-      this.handleLcuEvent(payload);
-    });
+      client.on("event", (payload: WampEventPayload) => {
+        if (this.lcuClient !== client) return;
+        this.handleLcuEvent(payload);
+      });
 
-    client.on("connected", () => {
-      if (this.lcuClient !== client) return;
-      this.broadcastBridgeStatus();
-      const syncPromise = this.handleLcuBecameConnected(client);
-      if (!initialSyncPromise) {
-        initialSyncPromise = syncPromise;
+      client.on("wsConnected", () => {
+        if (this.lcuClient !== client) return;
+        this.clearRestFallbackTimer();
+      });
+
+      client.on("connected", () => {
+        if (this.lcuClient !== client) return;
+        this.lcuStatusHint = null;
+        this.broadcastBridgeStatus();
+        const syncPromise = this.handleLcuBecameConnected(client);
+        if (!initialSyncPromise) {
+          initialSyncPromise = syncPromise;
+        }
+      });
+
+      client.on("disconnected", () => {
+        if (this.lcuClient !== client) return;
+        this.clearAutoAcceptTimer();
+        this.clearLoginReadinessTimer();
+        this.clearRestFallbackTimer();
+        this.autoAcceptFiredForCurrentPopup = false;
+        this.broadcastBridgeStatus();
+      });
+
+      try {
+        await client.connect();
+        if (initialSyncPromise) {
+          await initialSyncPromise;
+        } else if (this.lcuClient === client) {
+          await this.handleLcuBecameConnected(client);
+        }
+      } catch {
+        // LCU may still be finishing startup; next watcher poll or forceRediscoverLcu will retry
       }
-    });
+    })();
 
-    client.on("disconnected", () => {
-      if (this.lcuClient !== client) return;
-      this.clearAutoAcceptTimer();
-      this.clearLoginReadinessTimer();
-      this.autoAcceptFiredForCurrentPopup = false;
-      this.broadcastBridgeStatus();
-    });
-
+    this.connectingLcuPromise = run;
     try {
-      await client.connect();
-      if (initialSyncPromise) {
-        await initialSyncPromise;
-      } else if (this.lcuClient === client) {
-        await this.handleLcuBecameConnected(client);
+      await run;
+    } finally {
+      if (this.connectingLcuPromise === run) {
+        this.connectingLcuPromise = null;
       }
-    } catch {
-      // LcuClient auto-reconnects or discovery watcher will retry
     }
   }
 
@@ -2549,6 +2700,28 @@ export class DesktopBridge extends EventEmitter {
       }
     });
 
+    watcher.on("poll", (diag: DiscoveryDiagnostics) => {
+      if (this.discoveryWatcher !== watcher || this.isMockLcu || this.stopped) {
+        return;
+      }
+      const nextHint = this.isLcuConnected() ? null : diag.hint;
+      if (nextHint !== this.lcuStatusHint) {
+        this.lcuStatusHint = nextHint;
+        this.broadcastBridgeStatus();
+      }
+
+      // Critical retry fix: if credentials were already discovered earlier (so "found"
+      // did not re-fire because port/token stayed the same), but the initial LCU connect
+      // failed while League was still booting, retry automatically on every poll!
+      if (
+        diag.credentials &&
+        !this.isLcuConnected() &&
+        !this.connectingLcuPromise
+      ) {
+        void this.connectLcuClient(diag.credentials);
+      }
+    });
+
     watcher.on("lost", () => {
       if (this.discoveryWatcher !== watcher || this.isMockLcu) return;
       this.disconnectLcuClient();
@@ -2556,6 +2729,68 @@ export class DesktopBridge extends EventEmitter {
     });
 
     watcher.start();
+  }
+
+  private async ensureLcuCheckedRecently(): Promise<boolean> {
+    if (this.isLcuConnected()) return true;
+    const now = Date.now();
+    if (now - this.lastForceRediscoverAt < ON_DEMAND_DISCOVERY_COOLDOWN_MS) {
+      if (this.forceRediscoverPromise) {
+        return this.forceRediscoverPromise;
+      }
+      if (this.connectingLcuPromise) {
+        await this.connectingLcuPromise;
+      }
+      return this.isLcuConnected();
+    }
+    return this.forceRediscoverLcu();
+  }
+
+  async forceRediscoverLcu(): Promise<boolean> {
+    if (this.stopped) return false;
+    if (this.forceRediscoverPromise) {
+      return this.forceRediscoverPromise;
+    }
+
+    const task = (async (): Promise<boolean> => {
+      this.lastForceRediscoverAt = Date.now();
+      if (this.isMockLcu && this.mockLcu) {
+        if (!this.isLcuConnected()) {
+          await this.connectLcuClient(this.mockLcu.getCredentials());
+        }
+        return this.isLcuConnected();
+      }
+
+      if (this.connectingLcuPromise) {
+        await this.connectingLcuPromise;
+        if (this.isLcuConnected()) {
+          return true;
+        }
+      }
+
+      if (this.discoveryWatcher) {
+        const found = await this.discoveryWatcher.pollOnce();
+        const diag = this.discoveryWatcher.getLastDiagnostics();
+        this.lcuStatusHint = this.isLcuConnected() ? null : diag.hint;
+
+        if (found && !this.isLcuConnected()) {
+          await this.connectLcuClient(found);
+        } else if (this.connectingLcuPromise) {
+          await this.connectingLcuPromise;
+        }
+      }
+
+      return this.isLcuConnected();
+    })();
+
+    this.forceRediscoverPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.forceRediscoverPromise === task) {
+        this.forceRediscoverPromise = null;
+      }
+    }
   }
 
   // ---- Public API ----
@@ -2770,6 +3005,7 @@ export class DesktopBridge extends EventEmitter {
       lcuConnected: this.isLcuConnected(),
       isMockLcu: this.isMockLcu,
       lcuDiscoverySource: this.lcuCredentials?.source ?? (this.isMockLcu ? "mock" : null),
+      lcuStatusHint: this.isLcuConnected() ? null : this.lcuStatusHint,
       lcuPort: this.lcuCredentials?.port ?? null,
       gameflowPhase: this.lastGameflowPhase,
       summonerName: this.lastSummonerName,
@@ -2936,6 +3172,7 @@ export class DesktopBridge extends EventEmitter {
 
     this.clearAutoAcceptTimer();
     this.clearLoginReadinessTimer();
+    this.clearRestFallbackTimer();
     this.stopDiscoveryWatcher();
     this.disconnectLcuClient();
     this.disconnectRelaySocket();

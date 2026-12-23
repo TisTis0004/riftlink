@@ -170,6 +170,12 @@ function isRelevantLcuUri(uri: string): boolean {
   return RELEVANT_LCU_URI_PREFIXES.some((prefix) => uri.startsWith(prefix));
 }
 
+function isBunRuntime(): boolean {
+  return (
+    typeof (globalThis as unknown as { Bun?: unknown }).Bun !== "undefined"
+  );
+}
+
 export class LcuClient extends EventEmitter {
   private readonly credentials: LcuCredentials;
   private readonly authHeader: string;
@@ -209,19 +215,52 @@ export class LcuClient extends EventEmitter {
     return this.connected || this.restReachable;
   }
 
+  isWsConnected(): boolean {
+    return this.connected && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  isRestOnly(): boolean {
+    return !this.isWsConnected() && this.restReachable;
+  }
+
+  private async probeEndpoint(
+    endpoint: string
+  ): Promise<"reachable" | "unauthorized" | "unreachable"> {
+    try {
+      await this.request<unknown>("GET", endpoint);
+      return "reachable";
+    } catch (err) {
+      if (err instanceof LcuHttpError) {
+        if (err.status === 401 || err.status === 403) {
+          return "unauthorized";
+        }
+        // Any authenticated HTTP response (e.g. 404/500 while LCU plugins are still booting)
+        // proves the LCU HTTPS server is alive and accepted our Basic Auth credentials.
+        if (err.status > 0) {
+          return "reachable";
+        }
+      }
+      return "unreachable";
+    }
+  }
+
   async probeRestReachable(): Promise<boolean> {
-    try {
-      await this.request<unknown>("GET", "/lol-gameflow/v1/gameflow-phase");
-      return true;
-    } catch {
-      // Fall back to current-summoner probe
+    const probePaths = [
+      "/lol-gameflow/v1/gameflow-phase",
+      "/lol-summoner/v1/current-summoner",
+      "/system/v1/builds",
+      "/Help",
+    ];
+    for (const endpoint of probePaths) {
+      const outcome = await this.probeEndpoint(endpoint);
+      if (outcome === "reachable") {
+        return true;
+      }
+      if (outcome === "unauthorized") {
+        return false;
+      }
     }
-    try {
-      await this.request<unknown>("GET", "/lol-summoner/v1/current-summoner");
-      return true;
-    } catch {
-      return false;
-    }
+    return false;
   }
 
   async connect(): Promise<void> {
@@ -325,6 +364,11 @@ export class LcuClient extends EventEmitter {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
 
+      const useAgent =
+        this.credentials.protocol !== "http" &&
+        this.httpsAgent &&
+        !isBunRuntime();
+
       const wsOptions: WebSocket.ClientOptions = {
         headers: {
           Authorization: this.authHeader,
@@ -334,9 +378,7 @@ export class LcuClient extends EventEmitter {
         checkServerIdentity: (() =>
           undefined) as unknown as WebSocket.ClientOptions["checkServerIdentity"],
         handshakeTimeout: 5_000,
-        ...(this.credentials.protocol !== "http" && this.httpsAgent
-          ? { agent: this.httpsAgent }
-          : {}),
+        ...(useAgent ? { agent: this.httpsAgent! } : {}),
       };
 
       const socket = new WebSocket(url, wsOptions);
@@ -353,6 +395,7 @@ export class LcuClient extends EventEmitter {
           return;
         }
 
+        const wasConnected = this.isConnected();
         this.reconnectAttempt = 0;
         this.connected = true;
         this.restReachable = true;
@@ -363,7 +406,10 @@ export class LcuClient extends EventEmitter {
           // If sending immediately fails, close event will handle reconnect
         }
 
-        this.emit("connected");
+        if (!wasConnected) {
+          this.emit("connected");
+        }
+        this.emit("wsConnected");
 
         if (!settled) {
           settled = true;
@@ -379,9 +425,6 @@ export class LcuClient extends EventEmitter {
         if (!settled && rejectOnInitialError) {
           settled = true;
           this.connected = false;
-          if (this.ws === socket) {
-            this.ws = null;
-          }
           reject(err);
         }
       });
@@ -411,7 +454,7 @@ export class LcuClient extends EventEmitter {
           this.emit("disconnected");
         }
 
-        if (this.active && isCurrent) {
+        if (this.active && isCurrent && (!rejectOnInitialError || this.restReachable)) {
           this.scheduleReconnect();
         }
       });
@@ -464,14 +507,61 @@ export class LcuClient extends EventEmitter {
     this.emit("event", event);
   }
 
-  request<T = unknown>(
+  private async requestViaBunFetch<T>(
     method: string,
-    endpoint: string,
-    body?: unknown
+    normalizedPath: string,
+    payload: string | undefined
   ): Promise<T> {
-    const normalizedPath = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
-    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+    const url = `https://127.0.0.1:${this.credentials.port}${normalizedPath}`;
+    const headers: Record<string, string> = {
+      Authorization: this.authHeader,
+      Accept: "application/json",
+    };
+    if (payload !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
 
+    const fetchInit = {
+      method: method.toUpperCase(),
+      headers,
+      ...(payload !== undefined ? { body: payload } : {}),
+      tls: { rejectUnauthorized: false },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    } as RequestInit;
+
+    const res = await globalThis.fetch(url, fetchInit);
+    const status = res.status;
+    const rawText = await res.text();
+
+    let parsed: unknown = undefined;
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = rawText;
+      }
+    }
+
+    if (status >= 200 && status < 300) {
+      return parsed as T;
+    }
+
+    const errMessage =
+      parsed &&
+      typeof parsed === "object" &&
+      "message" in parsed &&
+      typeof (parsed as { message: unknown }).message === "string"
+        ? (parsed as { message: string }).message
+        : `LCU ${method.toUpperCase()} ${normalizedPath} failed with HTTP ${status}`;
+
+    throw new LcuHttpError(status, normalizedPath, errMessage, parsed);
+  }
+
+  private requestViaNodeHttp<T>(
+    method: string,
+    normalizedPath: string,
+    payload: string | undefined
+  ): Promise<T> {
     const headers: Record<string, string> = {
       Authorization: this.authHeader,
       Accept: "application/json",
@@ -569,6 +659,32 @@ export class LcuClient extends EventEmitter {
       }
       req.end();
     });
+  }
+
+  async request<T = unknown>(
+    method: string,
+    endpoint: string,
+    body?: unknown
+  ): Promise<T> {
+    const normalizedPath = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+
+    if (
+      isBunRuntime() &&
+      this.credentials.protocol !== "http" &&
+      typeof globalThis.fetch === "function"
+    ) {
+      try {
+        return await this.requestViaBunFetch<T>(method, normalizedPath, payload);
+      } catch (err) {
+        if (err instanceof LcuHttpError) {
+          throw err;
+        }
+        // Fallback to Node https.request on unexpected Bun fetch transport error
+      }
+    }
+
+    return this.requestViaNodeHttp<T>(method, normalizedPath, payload);
   }
 
   // ---- Profile & Match History ----

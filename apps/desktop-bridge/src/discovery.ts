@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import type { LcuCredentials } from "@riftlink/shared";
 
@@ -12,7 +13,10 @@ export type CommandRunner = (
 export interface FsAdapter {
   existsSync(p: string): boolean;
   readFileSync(p: string, enc: BufferEncoding): string;
+  readdirSync?(p: string): string[];
 }
+
+export type PortVerifier = (port: number) => Promise<boolean>;
 
 export interface DiscoveryOptions {
   platform?: NodeJS.Platform;
@@ -22,59 +26,194 @@ export interface DiscoveryOptions {
   commandRunner?: CommandRunner;
   fsAdapter?: FsAdapter;
   env?: Record<string, string | undefined>;
+  verifyPort?: PortVerifier;
 }
 
 export interface ProcessQueryEntry {
   processId: number;
+  name?: string;
   executablePath?: string;
   commandLine?: string;
   lockfileContent?: string;
 }
 
+export interface LockfileReadEntry {
+  path: string;
+  content: string;
+}
+
+export interface PowerShellDiscoveryResult {
+  processes: ProcessQueryEntry[];
+  lockfiles: LockfileReadEntry[];
+  leagueProcessRunning: boolean;
+  accessDenied: boolean;
+}
+
+export interface DiscoveryDiagnostics {
+  credentials: LcuCredentials | null;
+  leagueProcessRunning: boolean;
+  accessDenied: boolean;
+  hint: string | null;
+}
+
 const DEFAULT_POLL_INTERVAL_MS = 2000;
 const COMMAND_TIMEOUT_MS = 12_000;
 const COMMAND_MAX_BUFFER = 4 * 1024 * 1024;
+const PORT_VERIFY_TIMEOUT_MS = 500;
 
-const WINDOWS_FALLBACK_DRIVES = ["C:", "D:", "E:", "F:", "G:"] as const;
-const WINDOWS_FALLBACK_SUBPATHS = [
-  "\\Riot Games\\League of Legends\\lockfile",
-  "\\Games\\League of Legends\\lockfile",
-  "\\League of Legends\\lockfile",
+const WINDOWS_PRIMARY_DRIVES = ["C:", "D:", "E:", "F:", "G:"] as const;
+const WINDOWS_EXTRA_DRIVES = [
+  "H:",
+  "I:",
+  "J:",
+  "K:",
+  "L:",
+  "M:",
+  "N:",
+  "O:",
+  "P:",
+  "Q:",
+  "R:",
+  "S:",
+  "T:",
+  "U:",
+  "V:",
+  "W:",
+  "X:",
+  "Y:",
+  "Z:",
 ] as const;
+
+const WINDOWS_INSTALL_SUBDIRS = [
+  "\\Riot Games\\League of Legends",
+  "\\Riot Games\\League of Legends (PBE)",
+  "\\Games\\League of Legends",
+  "\\Games\\Riot Games\\League of Legends",
+  "\\League of Legends",
+  "\\Program Files\\Riot Games\\League of Legends",
+  "\\Program Files (x86)\\Riot Games\\League of Legends",
+  "\\Epic Games\\LeagueOfLegends",
+  "\\Program Files\\Epic Games\\LeagueOfLegends",
+] as const;
+
+const WINDOWS_FALLBACK_SUBPATHS = WINDOWS_INSTALL_SUBDIRS.map(
+  (sub) => `${sub}\\lockfile`
+);
 
 export const WINDOWS_FALLBACK_LOCKFILES: readonly string[] =
   WINDOWS_FALLBACK_SUBPATHS.flatMap((subpath) =>
-    WINDOWS_FALLBACK_DRIVES.map((drive) => `${drive}${subpath}`)
+    WINDOWS_PRIMARY_DRIVES.map((drive) => `${drive}${subpath}`)
   );
 
 const MACOS_FALLBACK_LOCKFILE =
   "/Applications/League of Legends.app/Contents/LoL/lockfile";
 
-const POWERSHELL_CIM_SCRIPT = [
-  "$r=@();$seen=@{};",
-  "function Read-Lf($p){",
-  "if(-not $p){return $null};",
-  "$lf=Join-Path (Split-Path $p -Parent) 'lockfile';",
-  "if(-not (Test-Path -LiteralPath $lf)){return $null};",
-  "try{$fs=[System.IO.File]::Open($lf,'Open','Read','ReadWrite,Delete');",
-  "$sr=New-Object System.IO.StreamReader($fs);",
-  "try{$sr.ReadToEnd()}finally{$sr.Close();$fs.Close()}}catch{$null}",
-  "};",
-  "try{foreach($c in @(Get-CimInstance Win32_Process -Filter \"Name = 'LeagueClientUx.exe'\" -ErrorAction SilentlyContinue)){",
-  "if($c){$seen[[int]$c.ProcessId]=$true;",
-  "$r+=[PSCustomObject]@{ProcessId=[int]$c.ProcessId;ExecutablePath=$c.ExecutablePath;CommandLine=$c.CommandLine;LockfileContent=(Read-Lf $c.ExecutablePath)}}",
-  "}}catch{};",
-  "try{foreach($p in @(Get-Process -Name 'LeagueClientUx','LeagueClient' -ErrorAction SilentlyContinue)){",
-  "if($p -and -not $seen.ContainsKey([int]$p.Id)){",
-  "$ep=$null;try{$ep=$p.Path}catch{};",
-  "$r+=[PSCustomObject]@{ProcessId=[int]$p.Id;ExecutablePath=$ep;CommandLine=$null;LockfileContent=(Read-Lf $ep)}}",
-  "}}catch{};",
-  "if($r.Count -gt 0){$r|ConvertTo-Json -Compress}",
-].join("");
+function escapePowerShellSingleQuoted(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+export function buildUnifiedPowerShellScript(
+  seedLockfiles: readonly string[] = []
+): string {
+  const seedArrayLiteral =
+    seedLockfiles.length > 0
+      ? `@(${seedLockfiles
+          .map((lf) => `'${escapePowerShellSingleQuoted(lf)}'`)
+          .join(",")})`
+      : "@()";
+
+  const subdirsLiteral = `@(${WINDOWS_INSTALL_SUBDIRS.map(
+    (sub) => `'${escapePowerShellSingleQuoted(sub.replace(/^\\+/, ""))}'`
+  ).join(",")})`;
+
+  return [
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+    "$procs=@();$seenPid=@{};$seenLf=@{};$lfList=New-Object System.Collections.Generic.List[string];",
+    "$leagueRunning=$false;$accessDenied=$false;",
+    "function Add-Lf($lf){",
+    "if(-not $lf){return};",
+    "$t=$lf.Trim();if(-not $t){return};",
+    "$k=$t.ToLowerInvariant();",
+    "if(-not $seenLf.ContainsKey($k)){$seenLf[$k]=$true;$lfList.Add($t)}",
+    "};",
+    "function Add-Dir($d){",
+    "if(-not $d){return};",
+    "$c=$d.Trim().Trim('\"').TrimEnd('\\','/');",
+    "if($c){Add-Lf (Join-Path $c 'lockfile')}",
+    "};",
+    "function Add-RiotSibling($exe){",
+    "if(-not $exe){return};",
+    "try{",
+    "$rcDir=Split-Path $exe -Parent;",
+    "$root=Split-Path $rcDir -Parent;",
+    "if($root){Add-Dir (Join-Path $root 'League of Legends');Add-Dir (Join-Path $root 'League of Legends (PBE)')}",
+    "}catch{}",
+    "};",
+    "function Read-Lf($lf){",
+    "if(-not $lf){return $null};",
+    "if(-not (Test-Path -LiteralPath $lf)){return $null};",
+    "try{$sh=[System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete;",
+    "$fs=[System.IO.File]::Open($lf,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,$sh);",
+    "$sr=New-Object System.IO.StreamReader($fs);",
+    "try{return $sr.ReadToEnd()}finally{$sr.Close();$fs.Close()}",
+    "}catch [System.UnauthorizedAccessException]{$script:accessDenied=$true;return $null}catch{};",
+    "try{$fs=[System.IO.File]::Open($lf,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::ReadWrite);",
+    "$sr=New-Object System.IO.StreamReader($fs);",
+    "try{return $sr.ReadToEnd()}finally{$sr.Close();$fs.Close()}",
+    "}catch [System.UnauthorizedAccessException]{$script:accessDenied=$true;return $null}catch{};",
+    "try{return (Get-Content -LiteralPath $lf -Raw -ErrorAction Stop)}",
+    "catch [System.UnauthorizedAccessException]{$script:accessDenied=$true;return $null}catch{return $null}",
+    "};",
+    `foreach($s in ${seedArrayLiteral}){Add-Lf $s};`,
+    "try{foreach($c in @(Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe' OR Name='LeagueClient.exe' OR Name='LeagueClientUxRender.exe' OR Name='RiotClientServices.exe'\" -ErrorAction SilentlyContinue)){",
+    "if(-not $c){continue};",
+    "$n=[string]$c.Name;$ep=$c.ExecutablePath;$pidNum=[int]$c.ProcessId;",
+    "if($n -like 'LeagueClient*'){$leagueRunning=$true;",
+    "$seenPid[$pidNum]=$true;",
+    "$lfC=$null;if($ep){$dir=Split-Path $ep -Parent;Add-Dir $dir;$lfC=Read-Lf (Join-Path $dir 'lockfile')};",
+    "$procs+=[PSCustomObject]@{ProcessId=$pidNum;Name=$n;ExecutablePath=$ep;CommandLine=$c.CommandLine;LockfileContent=$lfC}",
+    "}elseif($n -eq 'RiotClientServices.exe' -and $ep){Add-RiotSibling $ep}",
+    "}}catch{};",
+    "try{foreach($p in @(Get-Process -Name 'LeagueClientUx','LeagueClient','LeagueClientUxRender','RiotClientServices' -ErrorAction SilentlyContinue)){",
+    "if(-not $p){continue};",
+    "$n=[string]$p.ProcessName;$ep=$null;try{$ep=$p.Path}catch{};",
+    "if($n -like 'LeagueClient*'){$leagueRunning=$true;",
+    "if($ep){Add-Dir (Split-Path $ep -Parent)};",
+    "if(-not $seenPid.ContainsKey([int]$p.Id)){$seenPid[[int]$p.Id]=$true;",
+    "$lfC=$null;if($ep){$lfC=Read-Lf (Join-Path (Split-Path $ep -Parent) 'lockfile')};",
+    "$procs+=[PSCustomObject]@{ProcessId=[int]$p.Id;Name=$n;ExecutablePath=$ep;CommandLine=$null;LockfileContent=$lfC}}",
+    "}elseif($n -eq 'RiotClientServices' -and $ep){Add-RiotSibling $ep}",
+    "}}catch{};",
+    "foreach($rk in @(",
+    "'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Riot Game league_of_legends*',",
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Riot Game league_of_legends*',",
+    "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Riot Game league_of_legends*'",
+    ")){try{foreach($it in @(Get-ItemProperty -Path $rk -ErrorAction SilentlyContinue)){",
+    "if($it.InstallLocation){Add-Dir ([string]$it.InstallLocation)}",
+    "}}catch{}};",
+    "foreach($rk2 in @('HKCU:\\Software\\Riot Games, Inc\\League of Legends','HKLM:\\SOFTWARE\\WOW6432Node\\Riot Games, Inc\\League of Legends')){",
+    "try{$it=Get-ItemProperty -Path $rk2 -ErrorAction SilentlyContinue;",
+    "if($it){if($it.Location){Add-Dir ([string]$it.Location)};if($it.Path){Add-Dir ([string]$it.Path)}}",
+    "}catch{}};",
+    "try{$ws=New-Object -ComObject WScript.Shell;",
+    "foreach($sm in @((Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs\\Riot Games'),(Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Riot Games'))){",
+    "if($sm -and (Test-Path -LiteralPath $sm)){foreach($lnk in @(Get-ChildItem -LiteralPath $sm -Filter '*.lnk' -ErrorAction SilentlyContinue)){",
+    "try{$sc=$ws.CreateShortcut($lnk.FullName);$tp=[string]$sc.TargetPath;",
+    "if($tp -like '*LeagueClient*'){Add-Dir (Split-Path $tp -Parent)}elseif($tp -like '*RiotClient*'){Add-RiotSibling $tp}",
+    "}catch{}}}}}catch{};",
+    `try{$subs=${subdirsLiteral};foreach($drv in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)){`,
+    "if($drv.Name -and $drv.Name.Length -eq 1){$root=$drv.Root;foreach($sub in $subs){Add-Dir (Join-Path $root $sub)}}",
+    "}}catch{};",
+    "$lockfiles=@();",
+    "foreach($lf in $lfList){$c=Read-Lf $lf;if($c){$lockfiles+=[PSCustomObject]@{Path=$lf;Content=$c}}};",
+    "[PSCustomObject]@{Processes=$procs;Lockfiles=$lockfiles;LeagueRunning=$leagueRunning;AccessDenied=$accessDenied}|ConvertTo-Json -Depth 4 -Compress",
+  ].join("");
+}
 
 const defaultFsAdapter: FsAdapter = {
   existsSync: (p: string) => fs.existsSync(p),
   readFileSync: (p: string, enc: BufferEncoding) => fs.readFileSync(p, enc),
+  readdirSync: (p: string) => fs.readdirSync(p),
 };
 
 const defaultCommandRunner: CommandRunner = (command, args) => {
@@ -119,6 +258,30 @@ const defaultCommandRunner: CommandRunner = (command, args) => {
     }
   });
 };
+
+export function defaultVerifyPort(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+      resolve(false);
+      return;
+    }
+
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(ok);
+    };
+
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    socket.setTimeout(PORT_VERIFY_TIMEOUT_MS);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
 
 function stripBom(raw: string): string {
   return raw.replace(/^\uFEFF/, "");
@@ -247,56 +410,148 @@ export function parseLeagueUxCommandLine(
   return result;
 }
 
+function parseProcessItem(item: unknown): ProcessQueryEntry | null {
+  if (!item || typeof item !== "object") return null;
+  const record = item as Record<string, unknown>;
+  const rawPid = record.ProcessId ?? record.processId;
+  const pid =
+    typeof rawPid === "number"
+      ? rawPid
+      : typeof rawPid === "string" && isStrictNonNegativeInt(rawPid.trim())
+        ? Number.parseInt(rawPid.trim(), 10)
+        : NaN;
+
+  if (!Number.isSafeInteger(pid) || pid < 0) return null;
+
+  const rawName = record.Name ?? record.name;
+  const rawExec = record.ExecutablePath ?? record.executablePath;
+  const rawCmd = record.CommandLine ?? record.commandLine;
+  const rawLockfile = record.LockfileContent ?? record.lockfileContent;
+
+  const entry: ProcessQueryEntry = { processId: pid };
+  if (typeof rawName === "string" && rawName.trim().length > 0) {
+    entry.name = rawName.trim();
+  }
+  if (typeof rawExec === "string" && rawExec.trim().length > 0) {
+    entry.executablePath = rawExec.trim();
+  }
+  if (typeof rawCmd === "string" && rawCmd.trim().length > 0) {
+    entry.commandLine = rawCmd.trim();
+  }
+  if (typeof rawLockfile === "string" && rawLockfile.trim().length > 0) {
+    entry.lockfileContent = rawLockfile;
+  }
+  return entry;
+}
+
 /**
- * Parses JSON output from PowerShell `Get-CimInstance ... | ConvertTo-Json -Compress`.
- * Handles BOM/whitespace and PowerShell's quirk of emitting a single object vs array.
+ * Parses unified PowerShell discovery JSON output, supporting BOTH:
+ * - Enriched `{ Processes, Lockfiles, LeagueRunning, AccessDenied }` payloads
+ * - Legacy single object or array of `ProcessQueryEntry` objects
  */
-export function parsePowerShellCimOutput(stdout: string): ProcessQueryEntry[] {
-  if (typeof stdout !== "string") return [];
+export function parsePowerShellDiscoveryOutput(
+  stdout: string
+): PowerShellDiscoveryResult {
+  const empty: PowerShellDiscoveryResult = {
+    processes: [],
+    lockfiles: [],
+    leagueProcessRunning: false,
+    accessDenied: false,
+  };
+  if (typeof stdout !== "string") return empty;
   const cleaned = stripBom(stdout).trim();
-  if (!cleaned) return [];
+  if (!cleaned) return empty;
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(cleaned);
   } catch {
-    return [];
+    return empty;
   }
 
+  // Enriched unified payload
+  if (
+    parsed &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    ("Processes" in parsed ||
+      "processes" in parsed ||
+      "Lockfiles" in parsed ||
+      "lockfiles" in parsed ||
+      "LeagueRunning" in parsed ||
+      "leagueRunning" in parsed)
+  ) {
+    const rec = parsed as Record<string, unknown>;
+    const rawProcs = rec.Processes ?? rec.processes;
+    const procItems = Array.isArray(rawProcs)
+      ? rawProcs
+      : rawProcs && typeof rawProcs === "object"
+        ? [rawProcs]
+        : [];
+
+    const processes: ProcessQueryEntry[] = [];
+    for (const item of procItems) {
+      const entry = parseProcessItem(item);
+      if (entry) processes.push(entry);
+    }
+
+    const rawLockfiles = rec.Lockfiles ?? rec.lockfiles;
+    const lfItems = Array.isArray(rawLockfiles)
+      ? rawLockfiles
+      : rawLockfiles && typeof rawLockfiles === "object"
+        ? [rawLockfiles]
+        : [];
+
+    const lockfiles: LockfileReadEntry[] = [];
+    for (const item of lfItems) {
+      if (!item || typeof item !== "object") continue;
+      const lr = item as Record<string, unknown>;
+      const lfPath = lr.Path ?? lr.path;
+      const lfContent = lr.Content ?? lr.content;
+      if (
+        typeof lfPath === "string" &&
+        lfPath.trim().length > 0 &&
+        typeof lfContent === "string" &&
+        lfContent.trim().length > 0
+      ) {
+        lockfiles.push({ path: lfPath.trim(), content: lfContent });
+      }
+    }
+
+    const leagueRunningRaw = rec.LeagueRunning ?? rec.leagueRunning;
+    const accessDeniedRaw = rec.AccessDenied ?? rec.accessDenied;
+
+    return {
+      processes,
+      lockfiles,
+      leagueProcessRunning:
+        Boolean(leagueRunningRaw) || processes.length > 0,
+      accessDenied: Boolean(accessDeniedRaw),
+    };
+  }
+
+  // Legacy array or single ProcessQueryEntry object
   const items: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
-  const results: ProcessQueryEntry[] = [];
-
+  const processes: ProcessQueryEntry[] = [];
   for (const item of items) {
-    if (!item || typeof item !== "object") continue;
-    const record = item as Record<string, unknown>;
-    const rawPid = record.ProcessId ?? record.processId;
-    const pid =
-      typeof rawPid === "number"
-        ? rawPid
-        : typeof rawPid === "string" && isStrictNonNegativeInt(rawPid.trim())
-          ? Number.parseInt(rawPid.trim(), 10)
-          : NaN;
-
-    if (!Number.isSafeInteger(pid) || pid < 0) continue;
-
-    const rawExec = record.ExecutablePath ?? record.executablePath;
-    const rawCmd = record.CommandLine ?? record.commandLine;
-    const rawLockfile = record.LockfileContent ?? record.lockfileContent;
-
-    const entry: ProcessQueryEntry = { processId: pid };
-    if (typeof rawExec === "string" && rawExec.trim().length > 0) {
-      entry.executablePath = rawExec.trim();
-    }
-    if (typeof rawCmd === "string" && rawCmd.trim().length > 0) {
-      entry.commandLine = rawCmd.trim();
-    }
-    if (typeof rawLockfile === "string" && rawLockfile.trim().length > 0) {
-      entry.lockfileContent = rawLockfile;
-    }
-    results.push(entry);
+    const entry = parseProcessItem(item);
+    if (entry) processes.push(entry);
   }
 
-  return results;
+  return {
+    processes,
+    lockfiles: [],
+    leagueProcessRunning: processes.length > 0,
+    accessDenied: false,
+  };
+}
+
+/**
+ * Parses JSON output from PowerShell `Get-CimInstance ... | ConvertTo-Json -Compress`.
+ * Handles BOM/whitespace and PowerShell's quirk of emitting a single object vs array.
+ */
+export function parsePowerShellCimOutput(stdout: string): ProcessQueryEntry[] {
+  return parsePowerShellDiscoveryOutput(stdout).processes;
 }
 
 function parseWmicValueFormat(lines: string[]): ProcessQueryEntry[] {
@@ -620,12 +875,126 @@ function tryReadLockfile(
   }
 }
 
-function resolveEntriesToCredentials(
+async function tryReadLockfileResilient(
+  lockfilePath: string,
+  fsAdapter: FsAdapter,
+  isDefaultFs: boolean
+): Promise<LcuCredentials | null> {
+  let exists = false;
+  try {
+    exists = fsAdapter.existsSync(lockfilePath);
+  } catch {
+    return null;
+  }
+  if (!exists) return null;
+
+  try {
+    const content = fsAdapter.readFileSync(lockfilePath, "utf8");
+    return parseLockfileContent(content, lockfilePath);
+  } catch {
+    // On Windows under Bun, fs.readFileSync can fail with EBUSY/EPERM when LeagueClient.exe
+    // holds a write lock; try Bun.file().text() as a zero-subprocess fallback if available.
+    if (isDefaultFs) {
+      const bunGlobal = (
+        globalThis as unknown as {
+          Bun?: { file?: (p: string) => { text: () => Promise<string> } };
+        }
+      ).Bun;
+      if (bunGlobal && typeof bunGlobal.file === "function") {
+        try {
+          const content = await bunGlobal.file(lockfilePath).text();
+          return parseLockfileContent(content, lockfilePath);
+        } catch {
+          // Will fall through to PowerShell shared-read
+        }
+      }
+    }
+    return null;
+  }
+}
+
+async function pickFirstAliveCredential(
+  candidates: LcuCredentials[],
+  verifyPort: PortVerifier
+): Promise<LcuCredentials | null> {
+  const checkedPorts = new Map<number, boolean>();
+  for (const creds of candidates) {
+    let alive = checkedPorts.get(creds.port);
+    if (alive === undefined) {
+      try {
+        alive = await verifyPort(creds.port);
+      } catch {
+        alive = false;
+      }
+      checkedPorts.set(creds.port, alive);
+    }
+    if (alive) {
+      return creds;
+    }
+  }
+  return null;
+}
+
+async function resolvePowerShellResultToCredentials(
+  result: PowerShellDiscoveryResult,
+  fsAdapter: FsAdapter,
+  verifyPort: PortVerifier
+): Promise<LcuCredentials | null> {
+  const candidates: LcuCredentials[] = [];
+
+  // Pass 1: Live CommandLine args (highest authority — carries live port & token)
+  for (const entry of result.processes) {
+    if (!entry.commandLine) continue;
+    const fallbackDir = entry.executablePath
+      ? path.win32.dirname(entry.executablePath)
+      : undefined;
+    const creds = parseLeagueUxCommandLine(
+      entry.commandLine,
+      entry.processId,
+      "powershell",
+      fallbackDir
+    );
+    if (creds) candidates.push(creds);
+  }
+
+  // Pass 2: Shared-read LockfileContent attached directly to running League processes
+  for (const entry of result.processes) {
+    if (!entry.lockfileContent) continue;
+    const lockfilePath = entry.executablePath
+      ? path.win32.join(path.win32.dirname(entry.executablePath), "lockfile")
+      : undefined;
+    const creds = parseLockfileContent(entry.lockfileContent, lockfilePath);
+    if (creds) candidates.push(creds);
+  }
+
+  // Pass 3: Shared-read Lockfiles discovered across default path, Registry, RiotClientServices,
+  // Start Menu shortcuts, metadata, and all mounted drives (works even when Vanguard hides process paths!)
+  for (const lf of result.lockfiles) {
+    const creds = parseLockfileContent(lf.content, lf.path);
+    if (creds) candidates.push(creds);
+  }
+
+  // Pass 4: Adjacent lockfile read via fsAdapter for any process with ExecutablePath
+  for (const entry of result.processes) {
+    if (!entry.executablePath) continue;
+    const lockfilePath = path.win32.join(
+      path.win32.dirname(entry.executablePath),
+      "lockfile"
+    );
+    const creds = tryReadLockfile(lockfilePath, fsAdapter);
+    if (creds) candidates.push(creds);
+  }
+
+  return pickFirstAliveCredential(candidates, verifyPort);
+}
+
+async function resolveWmicEntriesToCredentials(
   entries: ProcessQueryEntry[],
-  source: "powershell" | "wmic",
-  fsAdapter: FsAdapter
-): LcuCredentials | null {
-  // First pass: check CommandLine args directly
+  fsAdapter: FsAdapter,
+  verifyPort: PortVerifier
+): Promise<LcuCredentials | null> {
+  const candidates: LcuCredentials[] = [];
+
   for (const entry of entries) {
     if (!entry.commandLine) continue;
     const fallbackDir = entry.executablePath
@@ -634,25 +1003,12 @@ function resolveEntriesToCredentials(
     const creds = parseLeagueUxCommandLine(
       entry.commandLine,
       entry.processId,
-      source,
+      "wmic",
       fallbackDir
     );
-    if (creds) return creds;
+    if (creds) candidates.push(creds);
   }
 
-  // Second pass: shared-read lockfile content captured inside PowerShell
-  // (works even when LeagueClient.exe holds an active Windows file-share lock)
-  for (const entry of entries) {
-    if (!entry.lockfileContent) continue;
-    const lockfilePath = entry.executablePath
-      ? path.win32.join(path.win32.dirname(entry.executablePath), "lockfile")
-      : undefined;
-    const creds = parseLockfileContent(entry.lockfileContent, lockfilePath);
-    if (creds) return creds;
-  }
-
-  // Third pass: UAC-elevated Admin League while Bridge runs as standard user
-  // yields empty CommandLine but often still exposes ExecutablePath -> check adjacent lockfile!
   for (const entry of entries) {
     if (!entry.executablePath) continue;
     const lockfilePath = path.win32.join(
@@ -660,13 +1016,13 @@ function resolveEntriesToCredentials(
       "lockfile"
     );
     const creds = tryReadLockfile(lockfilePath, fsAdapter);
-    if (creds) return creds;
+    if (creds) candidates.push(creds);
   }
 
-  return null;
+  return pickFirstAliveCredential(candidates, verifyPort);
 }
 
-function collectWindowsFastLockfileCandidates(
+function collectWindowsMetadataAndCustomLockfiles(
   options: DiscoveryOptions,
   fsAdapter: FsAdapter,
   env: Record<string, string | undefined>
@@ -683,24 +1039,47 @@ function collectWindowsFastLockfileCandidates(
   const programData =
     env.PROGRAMDATA || env.ProgramData || "C:\\ProgramData";
 
-  // Riot Client product_settings.yaml
-  const productSettingsPath = path.win32.join(
-    programData,
-    "Riot Games",
-    "Metadata",
-    "league_of_legends.live",
-    "league_of_legends.live.product_settings.yaml"
-  );
-  try {
-    if (fsAdapter.existsSync(productSettingsPath)) {
-      const yamlContent = fsAdapter.readFileSync(productSettingsPath, "utf8");
-      const installPath = parseRiotProductSettingsYaml(yamlContent);
-      if (installPath) {
-        candidates.push(path.win32.join(installPath, "lockfile"));
+  // Riot Client product_settings.yaml for live, PBE, and any regional patchlines
+  const metadataRoot = path.win32.join(programData, "Riot Games", "Metadata");
+  const knownProductDirs = ["league_of_legends.live", "league_of_legends.pbe"];
+  const discoveredProductDirs = [...knownProductDirs];
+
+  if (typeof fsAdapter.readdirSync === "function") {
+    try {
+      if (fsAdapter.existsSync(metadataRoot)) {
+        for (const entry of fsAdapter.readdirSync(metadataRoot)) {
+          if (
+            entry.toLowerCase().startsWith("league_of_legends") &&
+            !discoveredProductDirs.some(
+              (d) => d.toLowerCase() === entry.toLowerCase()
+            )
+          ) {
+            discoveredProductDirs.push(entry);
+          }
+        }
       }
+    } catch {
+      // Ignore unreadable Metadata directory
     }
-  } catch {
-    // Ignore unreadable Riot metadata file and continue
+  }
+
+  for (const productDir of discoveredProductDirs) {
+    const productSettingsPath = path.win32.join(
+      metadataRoot,
+      productDir,
+      `${productDir}.product_settings.yaml`
+    );
+    try {
+      if (fsAdapter.existsSync(productSettingsPath)) {
+        const yamlContent = fsAdapter.readFileSync(productSettingsPath, "utf8");
+        const installPath = parseRiotProductSettingsYaml(yamlContent);
+        if (installPath) {
+          candidates.push(path.win32.join(installPath, "lockfile"));
+        }
+      }
+    } catch {
+      // Ignore unreadable Riot metadata file and continue
+    }
   }
 
   // Riot Client RiotClientInstalls.json
@@ -721,70 +1100,220 @@ function collectWindowsFastLockfileCandidates(
     // Ignore unreadable RiotClientInstalls.json and continue
   }
 
-  for (const fallback of WINDOWS_FALLBACK_LOCKFILES) {
-    candidates.push(fallback);
+  return candidates;
+}
+
+function collectWindowsFastLockfileCandidates(
+  options: DiscoveryOptions,
+  fsAdapter: FsAdapter,
+  env: Record<string, string | undefined>
+): { allCandidates: string[]; seedCandidates: string[] } {
+  const priorityCandidates = collectWindowsMetadataAndCustomLockfiles(
+    options,
+    fsAdapter,
+    env
+  );
+
+  // Seed list for PowerShell stays compact while guaranteeing custom, metadata & C: default path
+  const seedRaw = [
+    ...priorityCandidates,
+    "C:\\Riot Games\\League of Legends\\lockfile",
+  ];
+
+  const allRaw: string[] = [...priorityCandidates, ...WINDOWS_FALLBACK_LOCKFILES];
+
+  // Expand to additional mounted drives H:-Z: whenever their root exists
+  for (const drive of WINDOWS_EXTRA_DRIVES) {
+    let driveExists = false;
+    try {
+      driveExists = fsAdapter.existsSync(`${drive}\\`);
+    } catch {
+      driveExists = false;
+    }
+    if (!driveExists) continue;
+    for (const subpath of WINDOWS_FALLBACK_SUBPATHS) {
+      allRaw.push(`${drive}${subpath}`);
+    }
   }
 
-  const seen = new Set<string>();
-  const deduped: string[] = [];
-  for (const lockfilePath of candidates) {
-    const key = lockfilePath.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(lockfilePath);
+  const dedupe = (items: string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of items) {
+      const key = item.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  };
+
+  return {
+    allCandidates: dedupe(allRaw),
+    seedCandidates: dedupe(seedRaw),
+  };
+}
+
+function resolvePortVerifier(options: DiscoveryOptions): PortVerifier {
+  if (options.verifyPort) {
+    return options.verifyPort;
   }
-  return deduped;
+  // When unit tests supply mocked fsAdapter/commandRunner or target a single explicit lockfile,
+  // skip live TCP socket probing unless options.verifyPort is explicitly provided.
+  if (
+    options.fsAdapter ||
+    options.commandRunner ||
+    (options.customLockfilePath && options.customLockfilePath.trim().length > 0)
+  ) {
+    return async () => true;
+  }
+  return defaultVerifyPort;
+}
+
+async function runWindowsPowerShellDiscovery(
+  commandRunner: CommandRunner,
+  script: string,
+  env: Record<string, string | undefined>,
+  isDefaultRunner: boolean
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const psArgs = [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    script,
+  ];
+
+  const primary = await commandRunner("powershell.exe", psArgs);
+  if (primary.exitCode === 0 && primary.stdout.trim().length > 0) {
+    return primary;
+  }
+
+  // Only try alternative PowerShell paths if primary failed to spawn or errored out
+  const shouldFallbackExe =
+    primary.exitCode !== 0 &&
+    (isDefaultRunner || /ENOENT|not recognized|not found/i.test(primary.stderr));
+
+  if (!shouldFallbackExe) {
+    return primary;
+  }
+
+  const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+  const fullWinPsPath = path.win32.join(
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe"
+  );
+
+  for (const fallbackBin of [fullWinPsPath, "pwsh.exe"]) {
+    const res = await commandRunner(fallbackBin, psArgs);
+    if (res.exitCode === 0 && res.stdout.trim().length > 0) {
+      return res;
+    }
+  }
+
+  return primary;
 }
 
 /**
- * Discovers running League of Legends LCU credentials on Windows (primary),
- * macOS, and Linux (dev/testing).
+ * Discovers running League of Legends LCU credentials along with actionable diagnostics
+ * (e.g., whether League is currently starting up or blocked by Admin UAC permissions).
  */
-export async function discoverLcuCredentials(
+export async function discoverLcuDiagnostics(
   options: DiscoveryOptions = {}
-): Promise<LcuCredentials | null> {
+): Promise<DiscoveryDiagnostics> {
   const platform = options.platform ?? process.platform;
   const fsAdapter = options.fsAdapter ?? defaultFsAdapter;
+  const isDefaultFs = !options.fsAdapter;
   const commandRunner = options.commandRunner ?? defaultCommandRunner;
+  const isDefaultRunner = !options.commandRunner;
   const env = options.env ?? process.env;
+  const verifyPort = resolvePortVerifier(options);
 
   // 0. Explicit lockfile override (e.g. Mock LCU or --lockfile CLI flag)
-  // When explicitly targeting a single lockfile path, do not fall through to
-  // spawning system-wide PowerShell/WMIC/ps process scans if the file does not exist yet.
   if (options.customLockfilePath && options.customLockfilePath.trim().length > 0) {
-    return tryReadLockfile(options.customLockfilePath, fsAdapter);
+    const creds = await tryReadLockfileResilient(
+      options.customLockfilePath,
+      fsAdapter,
+      isDefaultFs
+    );
+    if (creds && (await verifyPort(creds.port))) {
+      return {
+        credentials: creds,
+        leagueProcessRunning: true,
+        accessDenied: false,
+        hint: null,
+      };
+    }
+    return {
+      credentials: null,
+      leagueProcessRunning: false,
+      accessDenied: false,
+      hint: null,
+    };
   }
 
   if (platform === "win32") {
-    // 1. Fast lockfile discovery FIRST (<1ms, avoids spawning PowerShell when lockfile is readable)
-    const fastLockfiles = collectWindowsFastLockfileCandidates(
+    // 1. Fast lockfile discovery FIRST (<5ms when readable & port is alive)
+    const { allCandidates, seedCandidates } = collectWindowsFastLockfileCandidates(
       options,
       fsAdapter,
       env
     );
-    for (const lockfilePath of fastLockfiles) {
-      const creds = tryReadLockfile(lockfilePath, fsAdapter);
-      if (creds) return creds;
+    for (const lockfilePath of allCandidates) {
+      const creds = await tryReadLockfileResilient(
+        lockfilePath,
+        fsAdapter,
+        isDefaultFs
+      );
+      if (creds && (await verifyPort(creds.port))) {
+        return {
+          credentials: creds,
+          leagueProcessRunning: true,
+          accessDenied: false,
+          hint: null,
+        };
+      }
     }
 
-    // 2. Windows PowerShell CIM + Get-Process + shared-read lockfile fallback
-    const psResult = await commandRunner("powershell.exe", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-Command",
-      POWERSHELL_CIM_SCRIPT,
-    ]);
+    // 2. Unified Windows PowerShell discovery:
+    //    - Process CIM + Get-Process (LeagueClientUx, LeagueClient, LeagueClientUxRender, RiotClientServices)
+    //    - Windows Registry Uninstall & Riot Games keys
+    //    - Start Menu shortcuts & all mounted filesystem drives
+    //    - Shared-read FileShare.ReadWrite|Delete + Get-Content fallback on ALL candidate lockfiles
+    const psScript = buildUnifiedPowerShellScript(seedCandidates);
+    const psResult = await runWindowsPowerShellDiscovery(
+      commandRunner,
+      psScript,
+      env,
+      isDefaultRunner
+    );
+
+    let leagueProcessRunning = false;
+    let accessDenied = false;
 
     if (psResult.exitCode === 0 && psResult.stdout.trim().length > 0) {
-      const entries = parsePowerShellCimOutput(psResult.stdout);
-      const creds = resolveEntriesToCredentials(
-        entries,
-        "powershell",
-        fsAdapter
+      const parsed = parsePowerShellDiscoveryOutput(psResult.stdout);
+      leagueProcessRunning = parsed.leagueProcessRunning;
+      accessDenied = parsed.accessDenied;
+
+      const creds = await resolvePowerShellResultToCredentials(
+        parsed,
+        fsAdapter,
+        verifyPort
       );
-      if (creds) return creds;
+      if (creds) {
+        return {
+          credentials: creds,
+          leagueProcessRunning: true,
+          accessDenied: false,
+          hint: null,
+        };
+      }
     }
 
     // 3. WMIC fallback (older Windows systems or restricted PowerShell)
@@ -799,11 +1328,38 @@ export async function discoverLcuCredentials(
 
     if (wmicResult.exitCode === 0 && wmicResult.stdout.trim().length > 0) {
       const entries = parseWmicCsvOutput(wmicResult.stdout);
-      const creds = resolveEntriesToCredentials(entries, "wmic", fsAdapter);
-      if (creds) return creds;
+      if (entries.length > 0) {
+        leagueProcessRunning = true;
+      }
+      const creds = await resolveWmicEntriesToCredentials(
+        entries,
+        fsAdapter,
+        verifyPort
+      );
+      if (creds) {
+        return {
+          credentials: creds,
+          leagueProcessRunning: true,
+          accessDenied: false,
+          hint: null,
+        };
+      }
     }
 
-    return null;
+    let hint: string | null = null;
+    if (accessDenied && leagueProcessRunning) {
+      hint =
+        "League is running as Administrator — please run RiftLink as Administrator";
+    } else if (leagueProcessRunning) {
+      hint = "League of Legends detected — starting up...";
+    }
+
+    return {
+      credentials: null,
+      leagueProcessRunning,
+      accessDenied,
+      hint,
+    };
   }
 
   // macOS & Linux support (local dev / testing)
@@ -813,7 +1369,14 @@ export async function discoverLcuCredentials(
       "lockfile"
     );
     const creds = tryReadLockfile(customLockfile, fsAdapter);
-    if (creds) return creds;
+    if (creds && (await verifyPort(creds.port))) {
+      return {
+        credentials: creds,
+        leagueProcessRunning: true,
+        accessDenied: false,
+        hint: null,
+      };
+    }
   }
 
   const psArgs =
@@ -822,26 +1385,60 @@ export async function discoverLcuCredentials(
       : ["-eo", "pid=,args="];
   const psOutput = await commandRunner("ps", psArgs);
 
+  let nonWinLeagueRunning = false;
   if (psOutput.exitCode === 0 && psOutput.stdout.trim().length > 0) {
     const lines = psOutput.stdout.split(/\r?\n/);
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line.includes("LeagueClientUx")) continue;
+      nonWinLeagueRunning = true;
       const match = /^(\d+)\s+(.+)$/.exec(line);
       if (!match) continue;
       const pid = Number.parseInt(match[1], 10);
       const cmdLine = match[2];
       const creds = parseLeagueUxCommandLine(cmdLine, pid, "ps");
-      if (creds) return creds;
+      if (creds && (await verifyPort(creds.port))) {
+        return {
+          credentials: creds,
+          leagueProcessRunning: true,
+          accessDenied: false,
+          hint: null,
+        };
+      }
     }
   }
 
   if (platform === "darwin") {
     const macCreds = tryReadLockfile(MACOS_FALLBACK_LOCKFILE, fsAdapter);
-    if (macCreds) return macCreds;
+    if (macCreds && (await verifyPort(macCreds.port))) {
+      return {
+        credentials: macCreds,
+        leagueProcessRunning: true,
+        accessDenied: false,
+        hint: null,
+      };
+    }
   }
 
-  return null;
+  return {
+    credentials: null,
+    leagueProcessRunning: nonWinLeagueRunning,
+    accessDenied: false,
+    hint: nonWinLeagueRunning
+      ? "League of Legends detected — starting up..."
+      : null,
+  };
+}
+
+/**
+ * Discovers running League of Legends LCU credentials on Windows (primary),
+ * macOS, and Linux (dev/testing).
+ */
+export async function discoverLcuCredentials(
+  options: DiscoveryOptions = {}
+): Promise<LcuCredentials | null> {
+  const diag = await discoverLcuDiagnostics(options);
+  return diag.credentials;
 }
 
 function areCredentialsEqual(
@@ -862,11 +1459,18 @@ function areCredentialsEqual(
  * Periodically polls for League of Legends LCU credentials and emits:
  * - `"found"` (`LcuCredentials`) on initial discovery or whenever port/token/pid changes
  * - `"lost"` when the client disappears
+ * - `"poll"` (`DiscoveryDiagnostics`) after every completed poll cycle
  */
 export class LcuDiscoveryWatcher extends EventEmitter {
   private options: DiscoveryOptions;
   private timer: ReturnType<typeof setInterval> | null = null;
   private current: LcuCredentials | null = null;
+  private lastDiagnostics: DiscoveryDiagnostics = {
+    credentials: null,
+    leagueProcessRunning: false,
+    accessDenied: false,
+    hint: null,
+  };
   private running = false;
   private polling = false;
 
@@ -920,13 +1524,28 @@ export class LcuDiscoveryWatcher extends EventEmitter {
     return this.current ? { ...this.current } : null;
   }
 
+  getLastDiagnostics(): DiscoveryDiagnostics {
+    return {
+      ...this.lastDiagnostics,
+      credentials: this.lastDiagnostics.credentials
+        ? { ...this.lastDiagnostics.credentials }
+        : null,
+    };
+  }
+
+  clearCurrent(): void {
+    this.current = null;
+  }
+
   async pollOnce(): Promise<LcuCredentials | null> {
     if (this.polling) {
       return this.getCurrent();
     }
     this.polling = true;
     try {
-      const discovered = await discoverLcuCredentials(this.options);
+      const diagnostics = await discoverLcuDiagnostics(this.options);
+      this.lastDiagnostics = diagnostics;
+      const discovered = diagnostics.credentials;
       const previous = this.current;
 
       if (discovered && !areCredentialsEqual(previous, discovered)) {
@@ -936,6 +1555,8 @@ export class LcuDiscoveryWatcher extends EventEmitter {
         this.current = null;
         this.emit("lost");
       }
+
+      this.emit("poll", this.getLastDiagnostics());
 
       return this.getCurrent();
     } finally {

@@ -394,11 +394,51 @@ describe("LcuClient + MockLcuServer (self-signed HTTPS + WSS WAMP 1.0)", () => {
       expect(await client.probeRestReachable()).toBe(true);
       await client.connect();
       expect(client.isConnected()).toBe(true);
+      expect(client.isRestOnly()).toBe(true);
       expect(connectedEvents).toBe(1);
       expect(await client.getGameflowPhase()).toBe("None");
     } finally {
       client.disconnect();
       await new Promise<void>((resolve) => restOnlyServer.close(() => resolve()));
+    }
+  });
+
+  it("treats authenticated 404/early-boot responses as REST-reachable while rejecting 401 unauthorized", async () => {
+    const expectedAuth = `Basic ${Buffer.from("riot:boot-token").toString("base64")}`;
+    const earlyBootServer = http.createServer((req, res) => {
+      if (req.headers.authorization !== expectedAuth) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ errorCode: "RPC_ERROR", message: "Unauthorized" }));
+        return;
+      }
+      // During early League startup, gameflow & summoner plugins are not loaded yet (404)
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ errorCode: "RPC_ERROR", message: "No route found" }));
+    });
+
+    await new Promise<void>((resolve) => earlyBootServer.listen(0, "127.0.0.1", resolve));
+    const port = (earlyBootServer.address() as AddressInfo).port;
+
+    const validClient = new LcuClient({
+      pid: 4242,
+      port,
+      password: "boot-token",
+      protocol: "http",
+    });
+    const wrongAuthClient = new LcuClient({
+      pid: 4242,
+      port,
+      password: "wrong-token",
+      protocol: "http",
+    });
+
+    try {
+      expect(await validClient.probeRestReachable()).toBe(true);
+      expect(await wrongAuthClient.probeRestReachable()).toBe(false);
+    } finally {
+      validClient.disconnect();
+      wrongAuthClient.disconnect();
+      await new Promise<void>((resolve) => earlyBootServer.close(() => resolve()));
     }
   });
 });

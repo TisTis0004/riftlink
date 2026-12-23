@@ -409,6 +409,7 @@ export type BridgeWireMessage =
       isMockLcu: boolean;
       settings: BridgeSettings;
       lcuDiscoverySource?: string;
+      lcuStatusHint?: string;
     }
   | {
       kind: "ping";

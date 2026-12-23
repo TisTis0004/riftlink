@@ -22,6 +22,7 @@ export interface BridgeStatusSummary {
   lcuConnected: boolean;
   isMockLcu: boolean;
   lcuDiscoverySource: string | null;
+  lcuStatusHint?: string | null;
   lcuPort: number | null;
   gameflowPhase: string;
   summonerName: string | null;
@@ -59,7 +60,7 @@ function escapeHtml(value: string): string {
 
 function formatLeagueStatusText(status: BridgeStatusSummary): string {
   if (!status.lcuConnected) {
-    return "Waiting for League...";
+    return status.lcuStatusHint?.trim() || "Waiting for League...";
   }
   if (status.summonerName) {
     return `Connected \u2014 ${status.summonerName}`;
@@ -497,6 +498,18 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
       background: linear-gradient(180deg, rgba(232, 64, 87, 0.4), rgba(140, 20, 35, 0.6));
     }
 
+    button.mini-scan {
+      padding: 2px 8px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border-radius: 5px;
+      border-color: rgba(200, 170, 110, 0.45);
+      background: rgba(10, 200, 185, 0.12);
+      color: var(--gold-bright);
+    }
+
     button:disabled {
       opacity: 0.45;
       cursor: not-allowed;
@@ -716,7 +729,16 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
     <!-- Simple Status Badges -->
     <section class="status-strip">
       <div class="status-badge">
-        <div class="status-badge-head"><span>League of Legends</span></div>
+        <div class="status-badge-head">
+          <span>League of Legends</span>
+          <button
+            type="button"
+            id="btn-scan-lcu"
+            class="mini-scan"
+            style="${status.lcuConnected ? "display:none" : ""}"
+            onclick="scanForLeague()"
+          >Scan</button>
+        </div>
         <div class="status-badge-val">
           <span class="dot ${status.lcuConnected ? "online" : "warn"}" id="dot-lcu"></span>
           <span id="league-status-text">${safeLeagueText}</span>
@@ -934,11 +956,15 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
       const dotLcu = document.getElementById("dot-lcu");
       dotLcu.className = "dot " + (s.lcuConnected ? "online" : "warn");
       const leagueText = !s.lcuConnected
-        ? "Waiting for League..."
+        ? (s.lcuStatusHint || "Waiting for League...")
         : s.summonerName
           ? "Connected \u2014 " + s.summonerName
           : (s.isMockLcu ? "Connected \u2014 Demo" : "Connected");
       document.getElementById("league-status-text").textContent = leagueText;
+      const scanBtn = document.getElementById("btn-scan-lcu");
+      if (scanBtn) {
+        scanBtn.style.display = s.lcuConnected ? "none" : "";
+      }
 
       const dotPhone = document.getElementById("dot-phone");
       dotPhone.className = "dot " + (s.totalConnectedPeers > 0 ? "cyan" : "");
@@ -1014,6 +1040,32 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
       document.querySelectorAll(".mock-trigger-btn").forEach((btn) => {
         btn.disabled = !s.isMockLcu;
       });
+    }
+
+    async function scanForLeague() {
+      const btn = document.getElementById("btn-scan-lcu");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch("/api/lcu/reconnect", { method: "POST" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.status) applyStatus(data.status);
+          if (data.lcuConnected) {
+            showToast("Connected to League of Legends");
+          } else {
+            showToast(
+              (data.status && data.status.lcuStatusHint) ||
+                "League of Legends not detected yet"
+            );
+          }
+        } else {
+          showToast("Scan failed");
+        }
+      } catch {
+        showToast("Scan failed");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function refreshStatus() {

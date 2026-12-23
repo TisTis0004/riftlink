@@ -1,4 +1,7 @@
+import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
@@ -20,6 +23,7 @@ import {
 import { createRelayServer, type RelayServerInstance } from "@riftlink/relay";
 import { DesktopBridge, detectLanIpv4Addresses } from "../src/bridge-core.js";
 import type { BridgeStatusSummary } from "../src/dashboard-ui.js";
+import { MockLcuServer } from "../src/mock-lcu.js";
 
 class SimulatedMobileClient {
   private ws: WebSocket;
@@ -819,6 +823,93 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
       expect(ips).toEqual(["192.168.1.42"]);
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it("automatically recovers when lockfile is created before LCU HTTPS port binds and syncs both Web Tab and Mobile", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "riftlink-latebind-"));
+    const lockfilePath = path.join(tmpDir, "lockfile");
+
+    // Reserve a free ephemeral port, then close it so we know a port that is currently NOT listening
+    const probeSrv = net.createServer();
+    await new Promise<void>((resolve) => probeSrv.listen(0, "127.0.0.1", resolve));
+    const reservedPort = (probeSrv.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probeSrv.close(() => resolve()));
+
+    const password = "late-bind-password-123";
+
+    // Write lockfile BEFORE League HTTPS server binds (reproduces real Windows League startup!)
+    fs.writeFileSync(
+      lockfilePath,
+      `LeagueClient:5555:${reservedPort}:${password}:https`,
+      "utf8"
+    );
+
+    bridge = new DesktopBridge({
+      bridgeName: "LateBindTestPC",
+      lanPort: 0,
+      mockLcu: false,
+      disableConfigPersistence: true,
+      enableTunnel: false,
+      customLockfilePath: lockfilePath,
+      discoveryPollIntervalMs: 80,
+    });
+
+    let lateMockLcu: MockLcuServer | null = null;
+    try {
+      await bridge.start();
+
+      // Connect mobile while lockfile exists on disk but LCU HTTPS server is NOT listening yet
+      const lanMobile = await SimulatedMobileClient.connectViaLan(
+        `ws://127.0.0.1:${bridge.getLanPort()}/ws`,
+        bridge.getSessionCredentials().secretKeyBase64Url
+      );
+      openMobiles.push(lanMobile);
+
+      const auth = await lanMobile.authenticate("mobile-late-1", "Pixel 9");
+      expect(auth.snapshot.lcuConnected).toBe(false);
+
+      // Wait a couple of watcher ticks so initial connect fails on the dead port
+      await new Promise((r) => setTimeout(r, 220));
+      expect(bridge.isLcuConnected()).toBe(false);
+
+      // Prepare to receive automatic snapshot push once League finishes booting on that exact port
+      const snapshotPushPromise = lanMobile.waitForMessage(
+        (m) => m.kind === "state.snapshot" && m.snapshot.lcuConnected === true,
+        5000
+      );
+
+      // Now bind MockLcuServer on the SAME port & password (same credentials — "found" won't re-fire!)
+      lateMockLcu = new MockLcuServer({ port: reservedPort, password });
+      await lateMockLcu.start();
+
+      // DesktopBridge's poll retry must connect automatically and push full snapshot!
+      const pushed = await snapshotPushPromise;
+      expect(pushed.kind).toBe("state.snapshot");
+      if (pushed.kind === "state.snapshot") {
+        expect(pushed.snapshot.lcuConnected).toBe(true);
+        expect(pushed.snapshot.summoner?.gameName).toBe("HextechPilot");
+      }
+
+      // Desktop Web Tab /api/status must also immediately report connected + summonerName
+      const statusRes = await fetch(`${bridge.getDashboardUrl()}/api/status`);
+      const statusJson = (await statusRes.json()) as BridgeStatusSummary;
+      expect(statusJson.lcuConnected).toBe(true);
+      expect(statusJson.summonerName).toBe("HextechPilot#NA1");
+
+      // Test on-demand POST /api/lcu/reconnect endpoint as well
+      const reconnectRes = await fetch(`${bridge.getDashboardUrl()}/api/lcu/reconnect`, {
+        method: "POST",
+      });
+      expect(reconnectRes.status).toBe(200);
+      const reconnectJson = (await reconnectRes.json()) as { ok: boolean; lcuConnected: boolean };
+      expect(reconnectJson.ok).toBe(true);
+      expect(reconnectJson.lcuConnected).toBe(true);
+    } finally {
+      if (lateMockLcu) {
+        await lateMockLcu.stop();
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
