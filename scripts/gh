@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export GH_CONFIG_DIR="$ROOT/.tools/gh-config"
+export BROWSER="/usr/bin/firefox"
+export GH_NO_UPDATE_NOTIFIER=1
+exec "$ROOT/.tools/gh/bin/gh" "$@"

@@ -1,0 +1,39 @@
+{
+  "expo": {
+    "name": "RiftLink",
+    "slug": "riftlink-lol-remote",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "riftlink",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#010A13",
+    "splash": {
+      "backgroundColor": "#010A13",
+      "resizeMode": "contain"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.riftlink.lolremote",
+      "infoPlist": {
+        "NSCameraUsageDescription": "RiftLink uses the camera to scan your Desktop Bridge QR code for end-to-end encrypted pairing."
+      }
+    },
+    "android": {
+      "package": "com.riftlink.lolremote",
+      "adaptiveIcon": {
+        "backgroundColor": "#010A13"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.VIBRATE",
+        "android.permission.WAKE_LOCK",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "static",
+      "favicon": "./public/manifest.json"
+    }
+  }
+}

@@ -1,0 +1,2081 @@
+import { create } from "zustand";
+import {
+  EMOTE_WHEEL_SLOTS,
+  parsePairingInput,
+  type BlockedPlayer,
+  type BridgeSettings,
+  type ChampSelectSession,
+  type ChatConversation,
+  type ChatMessage,
+  type EmoteItem,
+  type EmoteWheelSlot,
+  type Friend,
+  type FriendRequest,
+  type FullStateSnapshot,
+  type GameQueue,
+  type GameflowPhase,
+  type LobbyState,
+  type MatchHistoryGame,
+  type PairingPayload,
+  type PositionPreference,
+  type RankedStats,
+  type ReadyCheckState,
+  type ReceivedInvitation,
+  type RecommendedRunePage,
+  type RpcMethod,
+  type RpcParams,
+  type RpcResult,
+  type RunePage,
+  type SearchState,
+  type SkinCarouselItem,
+  type SummonerProfile,
+  type WampEventPayload,
+  type WardSkinItem,
+} from "@riftlink/shared";
+import {
+  extractInitialPairingUrlFromWindow,
+  playMatchFoundChime,
+  showMatchFoundNotification,
+  storage,
+  triggerErrorHaptic,
+  triggerImpactHaptic,
+  triggerMatchFoundVibration,
+  triggerSelectionHaptic,
+} from "../platform/adapters";
+import {
+  RiftLinkConnection,
+  type ConnectionMode,
+  type RiftLinkConnectionCallbacks,
+} from "../transport/connection";
+
+export type { ConnectionMode };
+
+export interface ToastMessage {
+  id: string;
+  type: "info" | "success" | "warning" | "error";
+  title: string;
+  message: string;
+  body?: string;
+  createdAt: number;
+}
+
+export type ActiveTab =
+  | "play"
+  | "champ-select"
+  | "social"
+  | "profile"
+  | "cosmetics"
+  | "settings";
+
+export interface ConnectionLike {
+  connect: RiftLinkConnection["connect"];
+  sendRpc: RiftLinkConnection["sendRpc"];
+  disconnect: RiftLinkConnection["disconnect"];
+}
+
+export type ConnectionFactory = (
+  callbacks: RiftLinkConnectionCallbacks
+) => ConnectionLike;
+
+export interface ChampSelectSelectionUpdate {
+  spell1Id?: number;
+  spell2Id?: number;
+  selectedSkinId?: number;
+  wardSkinId?: number;
+}
+
+export interface ChampSelectReportInput {
+  offendedSummonerId?: number;
+  offendedPuuid?: string;
+  categories: string[];
+  comment?: string;
+  gameId?: number;
+}
+
+export interface SaveRunePagePayload {
+  id?: number;
+  name: string;
+  primaryStyleId: number;
+  subStyleId: number;
+  selectedPerkIds: number[];
+  current?: boolean;
+}
+
+const STORAGE_KEYS = {
+  deviceId: "riftlink.deviceId",
+  pairingPayload: "riftlink.pairingPayload",
+  deviceToken: "riftlink.deviceToken",
+  hapticsEnabled: "riftlink.hapticsEnabled",
+  soundEnabled: "riftlink.soundEnabled",
+} as const;
+
+const EMOTE_LOADOUT_KEY_TO_SLOT: Record<string, EmoteWheelSlot> = {
+  EMOTES_WHEEL_CENTER: "CENTER",
+  EMOTES_WHEEL_UPPER: "TOP",
+  EMOTES_WHEEL_UPPER_RIGHT: "TOP_RIGHT",
+  EMOTES_WHEEL_RIGHT: "RIGHT",
+  EMOTES_WHEEL_LOWER_RIGHT: "BOTTOM_RIGHT",
+  EMOTES_WHEEL_LOWER: "BOTTOM",
+  EMOTES_WHEEL_LOWER_LEFT: "BOTTOM_LEFT",
+  EMOTES_WHEEL_LEFT: "LEFT",
+  EMOTES_WHEEL_UPPER_LEFT: "TOP_LEFT",
+  EMOTES_START: "START",
+  EMOTES_FIRST_BLOOD: "FIRST_BLOOD",
+  EMOTES_ACE: "ACE",
+  EMOTES_VICTORY: "VICTORY",
+  CENTER: "CENTER",
+  TOP: "TOP",
+  TOP_RIGHT: "TOP_RIGHT",
+  RIGHT: "RIGHT",
+  BOTTOM_RIGHT: "BOTTOM_RIGHT",
+  BOTTOM: "BOTTOM",
+  BOTTOM_LEFT: "BOTTOM_LEFT",
+  LEFT: "LEFT",
+  TOP_LEFT: "TOP_LEFT",
+  START: "START",
+  FIRST_BLOOD: "FIRST_BLOOD",
+  ACE: "ACE",
+  VICTORY: "VICTORY",
+};
+
+function createEmptyEmoteWheel(): Record<EmoteWheelSlot, number | null> {
+  const wheel = {} as Record<EmoteWheelSlot, number | null>;
+  for (const slot of EMOTE_WHEEL_SLOTS) {
+    wheel[slot] = null;
+  }
+  return wheel;
+}
+
+function getOrCreateDeviceId(): string {
+  const existing = storage.getItem(STORAGE_KEYS.deviceId);
+  if (existing && existing.trim().length > 0) {
+    return existing.trim();
+  }
+  const randomPart =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const created = `mobile-${randomPart}`;
+  storage.setItem(STORAGE_KEYS.deviceId, created);
+  return created;
+}
+
+function readBoolPref(key: string, defaultValue: boolean): boolean {
+  const raw = storage.getItem(key);
+  if (raw === null) return defaultValue;
+  return raw !== "false";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeLcuUri(uri: string): string {
+  const qIndex = uri.indexOf("?");
+  const clean = qIndex >= 0 ? uri.slice(0, qIndex) : uri;
+  return clean.length > 1 && clean.endsWith("/") ? clean.slice(0, -1) : clean;
+}
+
+function dedupeMessages(messages: ChatMessage[]): ChatMessage[] {
+  const seen = new Map<string, ChatMessage>();
+  for (const msg of messages) {
+    if (!msg || typeof msg.id !== "string") continue;
+    seen.set(msg.id, msg);
+  }
+  return Array.from(seen.values());
+}
+
+function parseLoadoutUpdate(
+  rawData: unknown,
+  currentWheel: Record<EmoteWheelSlot, number | null>,
+  currentWardSkinId: number
+): {
+  changed: boolean;
+  emoteWheel: Record<EmoteWheelSlot, number | null>;
+  equippedWardSkinId: number;
+} {
+  const entries: unknown[] = Array.isArray(rawData)
+    ? rawData
+    : isRecord(rawData)
+      ? [rawData]
+      : [];
+
+  if (entries.length === 0) {
+    return {
+      changed: false,
+      emoteWheel: currentWheel,
+      equippedWardSkinId: currentWardSkinId,
+    };
+  }
+
+  let changed = false;
+  const nextWheel = { ...currentWheel };
+  let nextWard = currentWardSkinId;
+
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    const loadout = isRecord(entry.loadout) ? entry.loadout : entry;
+    for (const [key, value] of Object.entries(loadout)) {
+      if (!isRecord(value) || typeof value.itemId !== "number") continue;
+      const mappedSlot = EMOTE_LOADOUT_KEY_TO_SLOT[key];
+      if (mappedSlot) {
+        nextWheel[mappedSlot] = value.itemId > 0 ? value.itemId : null;
+        changed = true;
+        continue;
+      }
+      if (key === "WARD_SKIN_SLOT" || key === "WARD_SKIN") {
+        if (value.itemId >= 0) {
+          nextWard = value.itemId;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return {
+    changed,
+    emoteWheel: nextWheel,
+    equippedWardSkinId: nextWard,
+  };
+}
+
+const DEFAULT_SETTINGS: BridgeSettings = {
+  autoAccept: false,
+  autoAcceptDelayMs: 1500,
+};
+
+const INITIAL_DOMAIN_STATE = {
+  bridgeName: "",
+  lcuConnected: false,
+  isMockLcu: false,
+  lcuDiscoverySource: null as string | null,
+  lastStateSeq: 0,
+  gameflowPhase: "None" as GameflowPhase,
+  summoner: null as SummonerProfile | null,
+  ranked: null as RankedStats | null,
+  matchHistory: [] as MatchHistoryGame[],
+  queues: [] as GameQueue[],
+  lobby: null as LobbyState | null,
+  searchState: null as SearchState | null,
+  receivedInvitations: [] as ReceivedInvitation[],
+  readyCheck: null as ReadyCheckState | null,
+  champSelect: null as ChampSelectSession | null,
+  pickableChampionIds: [] as number[],
+  bannableChampionIds: [] as number[],
+  skinCarousel: [] as SkinCarouselItem[],
+  runePages: [] as RunePage[],
+  currentRunePageId: null as number | null,
+  recommendedRunePages: [] as RecommendedRunePage[],
+  friends: [] as Friend[],
+  friendRequests: [] as FriendRequest[],
+  blockedPlayers: [] as BlockedPlayer[],
+  conversations: [] as ChatConversation[],
+  messagesByConversation: {} as Record<string, ChatMessage[]>,
+  ownedWardSkins: [] as WardSkinItem[],
+  ownedEmotes: [] as EmoteItem[],
+  equippedWardSkinId: 0,
+  emoteWheel: createEmptyEmoteWheel(),
+  settings: { ...DEFAULT_SETTINGS },
+  selectedMatchDetails: null as MatchHistoryGame | null,
+  selectedMatchDetail: null as MatchHistoryGame | null,
+  loadingMatchDetails: false,
+  loadingMatchDetail: false,
+};
+
+let customConnectionFactory: ConnectionFactory | null = null;
+let activeConnection: ConnectionLike | null = null;
+let readyCheckAlertActive = false;
+let toastCounter = 0;
+const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function setConnectionFactory(factory: ConnectionFactory | null): void {
+  customConnectionFactory = factory;
+}
+
+function createConnection(callbacks: RiftLinkConnectionCallbacks): ConnectionLike {
+  if (customConnectionFactory) {
+    return customConnectionFactory(callbacks);
+  }
+  return new RiftLinkConnection(callbacks);
+}
+
+function clearAllToastTimers(): void {
+  for (const timer of toastTimers.values()) {
+    clearTimeout(timer);
+  }
+  toastTimers.clear();
+}
+
+export interface RiftStoreState {
+  // Connection & session
+  connectionMode: ConnectionMode;
+  connectionError: string | null;
+  errorBanner: string | null;
+  latencyMs: number | null;
+  pairingPayload: PairingPayload | null;
+  deviceId: string;
+  deviceToken: string | null;
+  bridgeName: string;
+  lcuConnected: boolean;
+  isMockLcu: boolean;
+  lcuDiscoverySource: string | null;
+  lastStateSeq: number;
+  isSyncing: boolean;
+
+  // UI & preferences
+  activeTab: ActiveTab;
+  hapticsEnabled: boolean;
+  soundEnabled: boolean;
+  toasts: ToastMessage[];
+  selectedMatchDetails: MatchHistoryGame | null;
+  selectedMatchDetail: MatchHistoryGame | null;
+  loadingMatchDetails: boolean;
+  loadingMatchDetail: boolean;
+
+  // LCU state
+  gameflowPhase: GameflowPhase;
+  summoner: SummonerProfile | null;
+  ranked: RankedStats | null;
+  matchHistory: MatchHistoryGame[];
+  queues: GameQueue[];
+  lobby: LobbyState | null;
+  searchState: SearchState | null;
+  receivedInvitations: ReceivedInvitation[];
+  readyCheck: ReadyCheckState | null;
+  champSelect: ChampSelectSession | null;
+  pickableChampionIds: number[];
+  bannableChampionIds: number[];
+  skinCarousel: SkinCarouselItem[];
+  runePages: RunePage[];
+  currentRunePageId: number | null;
+  recommendedRunePages: RecommendedRunePage[];
+  friends: Friend[];
+  friendRequests: FriendRequest[];
+  blockedPlayers: BlockedPlayer[];
+  conversations: ChatConversation[];
+  messagesByConversation: Record<string, ChatMessage[]>;
+  ownedWardSkins: WardSkinItem[];
+  ownedEmotes: EmoteItem[];
+  equippedWardSkinId: number;
+  emoteWheel: Record<EmoteWheelSlot, number | null>;
+  settings: BridgeSettings;
+
+  // Core lifecycle & state management
+  connectWithPairingInput: (input: string) => Promise<boolean>;
+  connectWithPairingPayload: (payload: PairingPayload) => Promise<boolean>;
+  restoreSavedSession: () => Promise<boolean>;
+  disconnectAndUnpair: () => void;
+  resyncFullState: () => Promise<FullStateSnapshot | null>;
+  setActiveTab: (tab: ActiveTab) => void;
+  setHapticsEnabled: (enabled: boolean) => void;
+  setSoundEnabled: (enabled: boolean) => void;
+  dismissToast: (id: string) => void;
+  pushToast: {
+    (toast: Omit<ToastMessage, "id" | "createdAt" | "message"> & { message?: string }): string;
+    (message: string, type?: ToastMessage["type"], body?: string): string;
+  };
+  applySnapshot: (snapshot: FullStateSnapshot) => void;
+  applyWampEvent: (event: WampEventPayload, stateSeq: number) => void;
+  rpc: {
+    <M extends RpcMethod>(method: M, params?: RpcParams<M>): Promise<RpcResult<M>>;
+    <TResult = unknown>(
+      method: string,
+      params?: Record<string, unknown>
+    ): Promise<TResult>;
+  };
+  executeOptimistic: <T>(
+    applyOptimistic: (state: RiftStoreState) => Partial<RiftStoreState>,
+    action: () => Promise<T>,
+    rollbackMessage?: string
+  ) => Promise<T | null>;
+
+  // Profile & match history
+  loadMatchDetails: (gameId: number) => Promise<MatchHistoryGame | null>;
+  clearMatchDetails: () => void;
+
+  // Lobby & matchmaking
+  createLobby: (queueId: number) => Promise<LobbyState | null>;
+  leaveLobby: () => Promise<{ ok: true } | null>;
+  setPositions: (
+    firstPreference: PositionPreference,
+    secondPreference: PositionPreference
+  ) => Promise<{ ok: true } | null>;
+  inviteToLobby: (toSummonerId: number) => Promise<{ ok: true } | null>;
+  kickLobbyMember: (summonerId: number) => Promise<{ ok: true } | null>;
+  promoteLobbyMember: (summonerId: number) => Promise<{ ok: true } | null>;
+  respondPartyInvite: (
+    invitationId: string,
+    accept: boolean
+  ) => Promise<{ ok: true } | null>;
+  startSearch: () => Promise<{ ok: true } | null>;
+  stopSearch: () => Promise<{ ok: true } | null>;
+
+  // Ready check & bridge settings
+  acceptReadyCheck: () => Promise<{ ok: true } | null>;
+  declineReadyCheck: () => Promise<{ ok: true } | null>;
+  setAutoAccept: (
+    enabled: boolean,
+    delayMs?: number
+  ) => Promise<BridgeSettings | null>;
+  setLeagueInstallDir: (
+    installDir: string | null
+  ) => Promise<BridgeSettings | null>;
+
+  // Social & chat
+  sendChatMessage: (
+    conversationId: string,
+    body: string,
+    toSummonerId?: number
+  ) => Promise<ChatMessage | null>;
+  openConversation: (friendId: string) => Promise<ChatConversation | null>;
+  sendFriendRequest: (
+    gameName: string,
+    tagLine: string
+  ) => Promise<{ ok: true } | null>;
+  respondFriendRequest: (
+    id: string,
+    accept: boolean
+  ) => Promise<{ ok: true } | null>;
+  removeFriend: (id: string) => Promise<{ ok: true } | null>;
+  blockPlayer: {
+    (target: { summonerId?: number; puuid?: string; id?: string }): Promise<{ ok: true } | null>;
+    (summonerIdOrId: number | string, puuid?: string): Promise<{ ok: true } | null>;
+  };
+  unblockPlayer: (id: string) => Promise<{ ok: true } | null>;
+
+  // Champion select
+  hoverChampion: (
+    actionId: number,
+    championId: number
+  ) => Promise<{ ok: true } | null>;
+  completeChampSelectAction: (
+    actionId: number,
+    championId?: number
+  ) => Promise<{ ok: true } | null>;
+  benchSwap: (championId: number) => Promise<{ ok: true } | null>;
+  rerollChampSelect: () => Promise<{ ok: true } | null>;
+  updateMySelection: (
+    patch: ChampSelectSelectionUpdate
+  ) => Promise<{ ok: true } | null>;
+  handleChampSelectSwap: (
+    kind: "trade" | "pickOrder" | "position",
+    id: number,
+    action: "request" | "accept" | "decline" | "cancel"
+  ) => Promise<{ ok: true } | null>;
+  reportChampSelectPlayer: (
+    payload: ChampSelectReportInput
+  ) => Promise<{ ok: true } | null>;
+  sendChampSelectChat: (body: string) => Promise<ChatMessage | null>;
+
+  // Runes
+  fetchRecommendedRunes: (
+    championId: number,
+    position?: string,
+    mapId?: number
+  ) => Promise<RecommendedRunePage[]>;
+  selectRunePage: (pageId: number) => Promise<{ ok: true } | null>;
+  saveRunePage: (page: SaveRunePagePayload) => Promise<RunePage | null>;
+  deleteRunePage: (pageId: number) => Promise<{ ok: true } | null>;
+
+  // Cosmetics
+  setWardSkin: (
+    wardSkinId: number
+  ) => Promise<{ equippedWardSkinId: number } | null>;
+  setEmoteWheel: (
+    wheel: Partial<Record<EmoteWheelSlot, number | null>>
+  ) => Promise<{ emoteWheel: Record<EmoteWheelSlot, number | null> } | null>;
+}
+
+function triggerMatchFoundAlerts(state: {
+  hapticsEnabled: boolean;
+  soundEnabled: boolean;
+}): void {
+  if (readyCheckAlertActive) return;
+  readyCheckAlertActive = true;
+  triggerMatchFoundVibration(state.hapticsEnabled);
+  playMatchFoundChime(state.soundEnabled);
+  showMatchFoundNotification(
+    "Match Found!",
+    "Your League of Legends match is ready. Tap to accept."
+  );
+}
+
+export const useRiftStore = create<RiftStoreState>((set, get) => {
+  const rpcImpl = <TResult = unknown>(
+    method: string,
+    params?: Record<string, unknown>
+  ): Promise<TResult> => {
+    if (!activeConnection) {
+      return Promise.reject(
+        new Error(`Not connected to PC bridge (RPC '${method}')`)
+      );
+    }
+    return activeConnection.sendRpc<TResult>(method, params);
+  };
+
+  return {
+    connectionMode: "disconnected",
+    connectionError: null,
+    errorBanner: null,
+    latencyMs: null,
+    pairingPayload: null,
+    deviceId: getOrCreateDeviceId(),
+    deviceToken: storage.getItem(STORAGE_KEYS.deviceToken),
+    isSyncing: false,
+
+    activeTab: "play",
+    hapticsEnabled: readBoolPref(STORAGE_KEYS.hapticsEnabled, true),
+    soundEnabled: readBoolPref(STORAGE_KEYS.soundEnabled, true),
+    toasts: [],
+
+    ...INITIAL_DOMAIN_STATE,
+
+    connectWithPairingInput: async (input: string): Promise<boolean> => {
+      try {
+        const parsed = parsePairingInput(input);
+        return await get().connectWithPairingPayload(parsed);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Invalid pairing input";
+        set({ connectionError: message, errorBanner: message });
+        triggerErrorHaptic(get().hapticsEnabled);
+        get().pushToast({
+          type: "error",
+          title: "Invalid Pairing Link",
+          body: message,
+        });
+        return false;
+      }
+    },
+
+    connectWithPairingPayload: async (
+      payload: PairingPayload
+    ): Promise<boolean> => {
+      if (activeConnection) {
+        try {
+          activeConnection.disconnect();
+        } catch {
+          // Ignore disconnect errors on previous instance
+        }
+        activeConnection = null;
+      }
+
+      const deviceId = get().deviceId || getOrCreateDeviceId();
+      const existingToken =
+        get().deviceToken ?? storage.getItem(STORAGE_KEYS.deviceToken) ?? undefined;
+
+      set({
+        pairingPayload: payload,
+        connectionError: null,
+        errorBanner: null,
+        connectionMode: "connecting",
+        bridgeName: payload.bridgeName ?? get().bridgeName,
+      });
+
+      const conn = createConnection({
+        onStateChange: (mode, detail) => {
+          set((state) => {
+            const nextErr =
+              mode === "lan" || mode === "relay"
+                ? null
+                : detail ?? state.connectionError;
+            return {
+              connectionMode: mode,
+              connectionError: nextErr,
+              errorBanner: nextErr,
+            };
+          });
+        },
+        onSnapshot: (snapshot, nextToken, bridgeName) => {
+          if (nextToken) {
+            storage.setItem(STORAGE_KEYS.deviceToken, nextToken);
+            set({ deviceToken: nextToken });
+          }
+          if (bridgeName) {
+            set({ bridgeName });
+          }
+          get().applySnapshot(snapshot);
+        },
+        onWampEvent: (event, stateSeq) => {
+          get().applyWampEvent(event, stateSeq);
+        },
+        onBridgeStatus: (status) => {
+          set((state) => ({
+            lcuConnected: status.lcuConnected,
+            isMockLcu: status.isMockLcu,
+            lcuDiscoverySource:
+              status.lcuDiscoverySource ?? state.lcuDiscoverySource,
+            settings: { ...status.settings },
+            lastStateSeq: Math.max(state.lastStateSeq, status.stateSeq),
+          }));
+        },
+        onRevoked: (reason) => {
+          storage.removeItem(STORAGE_KEYS.pairingPayload);
+          storage.removeItem(STORAGE_KEYS.deviceToken);
+          activeConnection = null;
+          readyCheckAlertActive = false;
+          set({
+            ...INITIAL_DOMAIN_STATE,
+            connectionMode: "disconnected",
+            connectionError: reason || "Device pairing was revoked by PC bridge",
+            errorBanner: reason || "Device pairing was revoked by PC bridge",
+            pairingPayload: null,
+            deviceToken: null,
+            latencyMs: null,
+          });
+          triggerErrorHaptic(get().hapticsEnabled);
+          get().pushToast({
+            type: "warning",
+            title: "Pairing Revoked",
+            body: reason || "Re-scan the QR code on your PC to reconnect.",
+          });
+        },
+        onLatency: (latencyMs) => {
+          set({ latencyMs });
+        },
+      });
+
+      activeConnection = conn;
+
+      try {
+        await conn.connect(payload, deviceId, existingToken);
+        storage.setItem(STORAGE_KEYS.pairingPayload, JSON.stringify(payload));
+        triggerImpactHaptic(get().hapticsEnabled);
+        return true;
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to connect to PC bridge";
+        if (activeConnection === conn) {
+          activeConnection = null;
+        }
+        set({
+          connectionMode: "disconnected",
+          connectionError: message,
+          errorBanner: message,
+        });
+        triggerErrorHaptic(get().hapticsEnabled);
+        get().pushToast({
+          type: "error",
+          title: "Connection Failed",
+          body: message,
+        });
+        return false;
+      }
+    },
+
+    restoreSavedSession: async (): Promise<boolean> => {
+      const windowPairingUrl = extractInitialPairingUrlFromWindow();
+      if (windowPairingUrl) {
+        return get().connectWithPairingInput(windowPairingUrl);
+      }
+
+      const rawSaved = storage.getItem(STORAGE_KEYS.pairingPayload);
+      if (!rawSaved) {
+        return false;
+      }
+
+      try {
+        const parsed = parsePairingInput(rawSaved);
+        return await get().connectWithPairingPayload(parsed);
+      } catch {
+        storage.removeItem(STORAGE_KEYS.pairingPayload);
+        return false;
+      }
+    },
+
+    disconnectAndUnpair: (): void => {
+      if (activeConnection) {
+        try {
+          activeConnection.disconnect();
+        } catch {
+          // Ignore close errors
+        }
+        activeConnection = null;
+      }
+      readyCheckAlertActive = false;
+      clearAllToastTimers();
+      storage.removeItem(STORAGE_KEYS.pairingPayload);
+      storage.removeItem(STORAGE_KEYS.deviceToken);
+      set({
+        ...INITIAL_DOMAIN_STATE,
+        connectionMode: "disconnected",
+        connectionError: null,
+        errorBanner: null,
+        latencyMs: null,
+        pairingPayload: null,
+        deviceToken: null,
+        isSyncing: false,
+      });
+    },
+
+    resyncFullState: async (): Promise<FullStateSnapshot | null> => {
+      if (!activeConnection || get().isSyncing) {
+        return null;
+      }
+      set({ isSyncing: true });
+      try {
+        const snapshot = await get().rpc("sync.fullState");
+        get().applySnapshot(snapshot);
+        return snapshot;
+      } catch (err) {
+        get().pushToast({
+          type: "error",
+          title: "Sync Failed",
+          body: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      } finally {
+        set({ isSyncing: false });
+      }
+    },
+
+    setActiveTab: (tab: ActiveTab): void => {
+      triggerSelectionHaptic(get().hapticsEnabled);
+      set({ activeTab: tab });
+    },
+
+    setHapticsEnabled: (enabled: boolean): void => {
+      storage.setItem(STORAGE_KEYS.hapticsEnabled, String(enabled));
+      set({ hapticsEnabled: enabled });
+    },
+
+    setSoundEnabled: (enabled: boolean): void => {
+      storage.setItem(STORAGE_KEYS.soundEnabled, String(enabled));
+      set({ soundEnabled: enabled });
+    },
+
+    dismissToast: (id: string): void => {
+      const existingTimer = toastTimers.get(id);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        toastTimers.delete(id);
+      }
+      set((state) => ({
+        toasts: state.toasts.filter((t) => t.id !== id),
+      }));
+    },
+
+    pushToast: ((
+      toastOrMessage:
+        | (Omit<ToastMessage, "id" | "createdAt" | "message"> & { message?: string })
+        | string,
+      type?: ToastMessage["type"],
+      body?: string
+    ): string => {
+      const id = `toast-${++toastCounter}-${Date.now().toString(36)}`;
+      const entry: ToastMessage =
+        typeof toastOrMessage === "string"
+          ? {
+              id,
+              type: type ?? "info",
+              title: toastOrMessage,
+              message: toastOrMessage,
+              ...(body ? { body } : {}),
+              createdAt: Date.now(),
+            }
+          : {
+              ...toastOrMessage,
+              message: toastOrMessage.message ?? toastOrMessage.title,
+              id,
+              createdAt: Date.now(),
+            };
+      set((state) => ({
+        toasts: [entry, ...state.toasts].slice(0, 4),
+      }));
+      const timer = setTimeout(() => {
+        toastTimers.delete(id);
+        get().dismissToast(id);
+      }, 4500);
+      toastTimers.set(id, timer);
+      return id;
+    }) as RiftStoreState["pushToast"],
+
+    applySnapshot: (snapshot: FullStateSnapshot): void => {
+      const prev = get();
+      const enteringReadyCheck =
+        (snapshot.gameflowPhase === "ReadyCheck" ||
+          (snapshot.readyCheck?.state === "InProgress" &&
+            snapshot.readyCheck.playerResponse === "None")) &&
+        prev.gameflowPhase !== "ReadyCheck" &&
+        prev.readyCheck?.state !== "InProgress";
+
+      if (
+        snapshot.gameflowPhase !== "ReadyCheck" &&
+        snapshot.readyCheck?.state !== "InProgress"
+      ) {
+        readyCheckAlertActive = false;
+      }
+
+      set({
+        lastStateSeq: snapshot.stateSeq,
+        bridgeName: snapshot.bridgeName || prev.bridgeName,
+        lcuConnected: snapshot.lcuConnected,
+        isMockLcu: snapshot.isMockLcu,
+        lcuDiscoverySource: snapshot.lcuDiscoverySource ?? null,
+        gameflowPhase: snapshot.gameflowPhase,
+        summoner: snapshot.summoner,
+        ranked: snapshot.ranked,
+        matchHistory: snapshot.matchHistory ?? [],
+        queues: snapshot.queues ?? [],
+        lobby: snapshot.lobby,
+        searchState: snapshot.searchState,
+        receivedInvitations: snapshot.receivedInvitations ?? [],
+        readyCheck: snapshot.readyCheck,
+        champSelect: snapshot.champSelect,
+        pickableChampionIds: snapshot.pickableChampionIds ?? [],
+        bannableChampionIds: snapshot.bannableChampionIds ?? [],
+        skinCarousel: snapshot.skinCarousel ?? [],
+        runePages: snapshot.runePages ?? [],
+        currentRunePageId: snapshot.currentRunePageId,
+        recommendedRunePages: snapshot.recommendedRunePages ?? [],
+        friends: snapshot.friends ?? [],
+        friendRequests: snapshot.friendRequests ?? [],
+        blockedPlayers: snapshot.blockedPlayers ?? [],
+        conversations: snapshot.conversations ?? [],
+        messagesByConversation: snapshot.messagesByConversation ?? {},
+        ownedWardSkins: snapshot.ownedWardSkins ?? [],
+        ownedEmotes: snapshot.ownedEmotes ?? [],
+        equippedWardSkinId: snapshot.equippedWardSkinId ?? 0,
+        emoteWheel: snapshot.emoteWheel
+          ? { ...createEmptyEmoteWheel(), ...snapshot.emoteWheel }
+          : createEmptyEmoteWheel(),
+        settings: snapshot.settings
+          ? { ...snapshot.settings }
+          : { ...DEFAULT_SETTINGS },
+      });
+
+      if (enteringReadyCheck) {
+        triggerMatchFoundAlerts(get());
+      }
+    },
+
+    applyWampEvent: (event: WampEventPayload, stateSeq: number): void => {
+      const prev = get();
+      if (stateSeq > 0 && prev.lastStateSeq > 0 && stateSeq <= prev.lastStateSeq) {
+        return;
+      }
+
+      const hasSequenceGap =
+        prev.lastStateSeq > 0 && stateSeq > prev.lastStateSeq + 1;
+
+      const uri = normalizeLcuUri(event.uri);
+      const isDelete = event.eventType === "Delete";
+      const patch: Partial<RiftStoreState> = {
+        lastStateSeq: Math.max(prev.lastStateSeq, stateSeq),
+      };
+
+      let shouldTriggerMatchFound = false;
+
+      if (uri === "/lol-gameflow/v1/gameflow-phase") {
+        if (typeof event.data === "string") {
+          const nextPhase = event.data as GameflowPhase;
+          patch.gameflowPhase = nextPhase;
+          if (nextPhase === "ReadyCheck") {
+            if (prev.gameflowPhase !== "ReadyCheck") {
+              shouldTriggerMatchFound = true;
+            }
+          } else {
+            readyCheckAlertActive = false;
+            if (prev.readyCheck?.state === "InProgress") {
+              patch.readyCheck = null;
+            }
+          }
+        }
+      } else if (uri === "/lol-summoner/v1/current-summoner") {
+        patch.summoner = isDelete ? null : (event.data as SummonerProfile);
+      } else if (uri === "/lol-ranked/v1/current-ranked-stats") {
+        patch.ranked = isDelete ? null : (event.data as RankedStats);
+      } else if (uri === "/lol-lobby/v2/lobby") {
+        patch.lobby = isDelete ? null : (event.data as LobbyState);
+      } else if (
+        uri === "/lol-lobby/v2/lobby/matchmaking/search-state" ||
+        uri === "/lol-matchmaking/v1/search"
+      ) {
+        patch.searchState = isDelete ? null : (event.data as SearchState);
+      } else if (uri === "/lol-lobby/v2/received-invitations") {
+        if (isDelete) {
+          patch.receivedInvitations = [];
+        } else if (Array.isArray(event.data)) {
+          patch.receivedInvitations = event.data as ReceivedInvitation[];
+        }
+      } else if (uri === "/lol-matchmaking/v1/ready-check") {
+        if (isDelete || !isRecord(event.data)) {
+          patch.readyCheck = null;
+          readyCheckAlertActive = false;
+        } else {
+          const nextRc = event.data as unknown as ReadyCheckState;
+          patch.readyCheck = nextRc;
+          if (
+            nextRc.state === "InProgress" &&
+            nextRc.playerResponse === "None"
+          ) {
+            shouldTriggerMatchFound = true;
+          } else if (nextRc.state !== "InProgress") {
+            readyCheckAlertActive = false;
+          }
+        }
+      } else if (uri === "/lol-champ-select/v1/session") {
+        patch.champSelect = isDelete
+          ? null
+          : (event.data as ChampSelectSession);
+      } else if (uri === "/lol-champ-select/v1/skin-carousel-skins") {
+        patch.skinCarousel = isDelete
+          ? []
+          : Array.isArray(event.data)
+            ? (event.data as SkinCarouselItem[])
+            : prev.skinCarousel;
+      } else if (uri === "/lol-champ-select/v1/pickable-champion-ids") {
+        patch.pickableChampionIds = isDelete
+          ? []
+          : Array.isArray(event.data)
+            ? (event.data as number[])
+            : prev.pickableChampionIds;
+      } else if (uri === "/lol-champ-select/v1/bannable-champion-ids") {
+        patch.bannableChampionIds = isDelete
+          ? []
+          : Array.isArray(event.data)
+            ? (event.data as number[])
+            : prev.bannableChampionIds;
+      } else if (uri === "/lol-perks/v1/pages") {
+        if (isDelete) {
+          patch.runePages = [];
+        } else if (Array.isArray(event.data)) {
+          const pages = event.data as RunePage[];
+          patch.runePages = pages;
+          const activePage = pages.find((p) => p.current);
+          if (activePage) {
+            patch.currentRunePageId = activePage.id;
+          }
+        }
+      } else if (uri.startsWith("/lol-perks/v1/pages/")) {
+        const pageIdStr = uri.slice("/lol-perks/v1/pages/".length);
+        const pageId = Number(pageIdStr);
+        if (isDelete && Number.isFinite(pageId)) {
+          patch.runePages = prev.runePages.filter((p) => p.id !== pageId);
+          if (prev.currentRunePageId === pageId) {
+            patch.currentRunePageId = patch.runePages[0]?.id ?? null;
+          }
+        } else if (!isDelete && isRecord(event.data)) {
+          const updated = event.data as unknown as RunePage;
+          const exists = prev.runePages.some((p) => p.id === updated.id);
+          const nextPages = exists
+            ? prev.runePages.map((p) =>
+                p.id === updated.id
+                  ? updated
+                  : updated.current
+                    ? { ...p, current: false }
+                    : p
+              )
+            : [
+                ...prev.runePages.map((p) =>
+                  updated.current ? { ...p, current: false } : p
+                ),
+                updated,
+              ];
+          patch.runePages = nextPages;
+          if (updated.current) {
+            patch.currentRunePageId = updated.id;
+          }
+        }
+      } else if (uri === "/lol-perks/v1/currentpage") {
+        if (isDelete) {
+          patch.currentRunePageId = null;
+        } else if (typeof event.data === "number") {
+          patch.currentRunePageId = event.data;
+          patch.runePages = prev.runePages.map((p) => ({
+            ...p,
+            current: p.id === event.data,
+          }));
+        } else if (isRecord(event.data) && typeof event.data.id === "number") {
+          const page = event.data as unknown as RunePage;
+          patch.currentRunePageId = page.id;
+          const exists = prev.runePages.some((p) => p.id === page.id);
+          patch.runePages = exists
+            ? prev.runePages.map((p) =>
+                p.id === page.id
+                  ? { ...page, current: true }
+                  : { ...p, current: false }
+              )
+            : [
+                ...prev.runePages.map((p) => ({ ...p, current: false })),
+                { ...page, current: true },
+              ];
+        }
+      } else if (uri === "/lol-chat/v1/friends") {
+        if (isDelete) {
+          patch.friends = [];
+        } else if (Array.isArray(event.data)) {
+          patch.friends = event.data as Friend[];
+        }
+      } else if (uri.startsWith("/lol-chat/v1/friends/")) {
+        const friendId = decodeURIComponent(
+          uri.slice("/lol-chat/v1/friends/".length)
+        );
+        if (isDelete) {
+          patch.friends = prev.friends.filter(
+            (f) => f.id !== friendId && f.puuid !== friendId
+          );
+        } else if (isRecord(event.data)) {
+          const friend = event.data as unknown as Friend;
+          const key = friend.id || friendId;
+          const exists = prev.friends.some(
+            (f) => f.id === key || (friend.puuid && f.puuid === friend.puuid)
+          );
+          patch.friends = exists
+            ? prev.friends.map((f) =>
+                f.id === key || (friend.puuid && f.puuid === friend.puuid)
+                  ? { ...f, ...friend }
+                  : f
+              )
+            : [...prev.friends, friend];
+        }
+      } else if (uri === "/lol-chat/v1/friend-requests") {
+        if (isDelete) {
+          patch.friendRequests = [];
+        } else if (Array.isArray(event.data)) {
+          patch.friendRequests = event.data as FriendRequest[];
+        }
+      } else if (uri.startsWith("/lol-chat/v1/friend-requests/")) {
+        const reqId = decodeURIComponent(
+          uri.slice("/lol-chat/v1/friend-requests/".length)
+        );
+        if (isDelete) {
+          patch.friendRequests = prev.friendRequests.filter(
+            (r) => r.id !== reqId && r.puuid !== reqId
+          );
+        } else if (isRecord(event.data)) {
+          const req = event.data as unknown as FriendRequest;
+          const exists = prev.friendRequests.some((r) => r.id === req.id);
+          patch.friendRequests = exists
+            ? prev.friendRequests.map((r) => (r.id === req.id ? req : r))
+            : [...prev.friendRequests, req];
+        }
+      } else if (uri === "/lol-chat/v1/blocked-players") {
+        if (isDelete) {
+          patch.blockedPlayers = [];
+        } else if (Array.isArray(event.data)) {
+          patch.blockedPlayers = event.data as BlockedPlayer[];
+        }
+      } else if (uri.startsWith("/lol-chat/v1/blocked-players/")) {
+        const blockedId = decodeURIComponent(
+          uri.slice("/lol-chat/v1/blocked-players/".length)
+        );
+        if (isDelete) {
+          patch.blockedPlayers = prev.blockedPlayers.filter(
+            (b) => b.id !== blockedId && b.puuid !== blockedId
+          );
+        } else if (isRecord(event.data)) {
+          const blocked = event.data as unknown as BlockedPlayer;
+          const exists = prev.blockedPlayers.some((b) => b.id === blocked.id);
+          patch.blockedPlayers = exists
+            ? prev.blockedPlayers.map((b) =>
+                b.id === blocked.id ? blocked : b
+              )
+            : [...prev.blockedPlayers, blocked];
+        }
+      } else if (uri === "/lol-chat/v1/conversations") {
+        if (isDelete) {
+          patch.conversations = [];
+        } else if (Array.isArray(event.data)) {
+          patch.conversations = event.data as ChatConversation[];
+        }
+      } else if (uri.startsWith("/lol-chat/v1/conversations/")) {
+        const msgMatch = uri.match(
+          /^\/lol-chat\/v1\/conversations\/([^/]+)\/messages(?:\/([^/]+))?$/
+        );
+        if (msgMatch) {
+          const cid = decodeURIComponent(msgMatch[1]);
+          const msgId = msgMatch[2] ? decodeURIComponent(msgMatch[2]) : null;
+          const existingList = prev.messagesByConversation[cid] ?? [];
+
+          if (isDelete && msgId) {
+            patch.messagesByConversation = {
+              ...prev.messagesByConversation,
+              [cid]: existingList.filter((m) => m.id !== msgId),
+            };
+          } else if (Array.isArray(event.data)) {
+            const incoming = event.data as ChatMessage[];
+            const merged = dedupeMessages([...existingList, ...incoming]);
+            patch.messagesByConversation = {
+              ...prev.messagesByConversation,
+              [cid]: merged,
+            };
+            const lastMsg = merged[merged.length - 1];
+            if (lastMsg) {
+              const convExists = prev.conversations.some((c) => c.id === cid);
+              patch.conversations = convExists
+                ? prev.conversations.map((c) =>
+                    c.id === cid ? { ...c, lastMessage: lastMsg } : c
+                  )
+                : [
+                    ...prev.conversations,
+                    {
+                      id: cid,
+                      name: lastMsg.fromName ?? cid,
+                      type: lastMsg.type === "groupchat" ? "championSelect" : "chat",
+                      unreadMessageCount: 0,
+                      lastMessage: lastMsg,
+                    },
+                  ];
+            }
+          } else if (isRecord(event.data)) {
+            const msg = event.data as unknown as ChatMessage;
+            const merged = dedupeMessages([...existingList, msg]);
+            const isNewMessage = merged.length > existingList.length;
+            patch.messagesByConversation = {
+              ...prev.messagesByConversation,
+              [cid]: merged,
+            };
+
+            const isFromSelf =
+              prev.summoner !== null &&
+              (msg.fromSummonerId === prev.summoner.summonerId ||
+                msg.fromId === prev.summoner.puuid);
+
+            const convExists = prev.conversations.some((c) => c.id === cid);
+            patch.conversations = convExists
+              ? prev.conversations.map((c) =>
+                  c.id === cid
+                    ? {
+                        ...c,
+                        lastMessage: msg,
+                        unreadMessageCount:
+                          isNewMessage && !isFromSelf
+                            ? c.unreadMessageCount + 1
+                            : c.unreadMessageCount,
+                      }
+                    : c
+                )
+              : [
+                  ...prev.conversations,
+                  {
+                    id: cid,
+                    name: msg.fromName ?? cid,
+                    type: msg.type === "groupchat" ? "championSelect" : "chat",
+                    unreadMessageCount: isNewMessage && !isFromSelf ? 1 : 0,
+                    lastMessage: msg,
+                  },
+                ];
+          }
+        } else {
+          const cid = decodeURIComponent(
+            uri.slice("/lol-chat/v1/conversations/".length)
+          );
+          if (isDelete) {
+            patch.conversations = prev.conversations.filter(
+              (c) => c.id !== cid
+            );
+          } else if (isRecord(event.data)) {
+            const conv = event.data as unknown as ChatConversation;
+            const exists = prev.conversations.some((c) => c.id === conv.id);
+            patch.conversations = exists
+              ? prev.conversations.map((c) =>
+                  c.id === conv.id ? { ...c, ...conv } : c
+                )
+              : [...prev.conversations, conv];
+          }
+        }
+      } else if (
+        uri === "/lol-loadouts/v4/loadouts" ||
+        uri.startsWith("/lol-loadouts/v4/loadouts/")
+      ) {
+        if (!isDelete) {
+          const parsed = parseLoadoutUpdate(
+            event.data,
+            prev.emoteWheel,
+            prev.equippedWardSkinId
+          );
+          if (parsed.changed) {
+            patch.emoteWheel = parsed.emoteWheel;
+            patch.equippedWardSkinId = parsed.equippedWardSkinId;
+          }
+        }
+      }
+
+      set(patch);
+
+      if (shouldTriggerMatchFound) {
+        triggerMatchFoundAlerts(get());
+      }
+
+      if (hasSequenceGap) {
+        void get().resyncFullState();
+      }
+    },
+
+    rpc: rpcImpl as RiftStoreState["rpc"],
+
+    executeOptimistic: async <T>(
+      applyOptimistic: (state: RiftStoreState) => Partial<RiftStoreState>,
+      action: () => Promise<T>,
+      rollbackMessage?: string
+    ): Promise<T | null> => {
+      const preState = get();
+      const preSeq = preState.lastStateSeq;
+      const optimisticPatch = applyOptimistic(preState);
+
+      const rollbackPatch: Partial<RiftStoreState> = {};
+      for (const key of Object.keys(optimisticPatch) as Array<
+        keyof RiftStoreState
+      >) {
+        (rollbackPatch as Record<string, unknown>)[key] = preState[key];
+      }
+
+      if (Object.keys(optimisticPatch).length > 0) {
+        set(optimisticPatch);
+      }
+      triggerSelectionHaptic(get().hapticsEnabled);
+
+      try {
+        return await action();
+      } catch (err) {
+        if (get().lastStateSeq === preSeq && Object.keys(rollbackPatch).length > 0) {
+          set(rollbackPatch);
+        }
+        triggerErrorHaptic(get().hapticsEnabled);
+        get().pushToast({
+          type: "error",
+          title: rollbackMessage ?? "Action failed",
+          body: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+
+    // ---- Profile & Match History ----
+    loadMatchDetails: async (
+      gameId: number
+    ): Promise<MatchHistoryGame | null> => {
+      set({ loadingMatchDetails: true, loadingMatchDetail: true });
+      try {
+        const details = await get().rpc("profile.getMatchDetails", { gameId });
+        set({
+          selectedMatchDetails: details,
+          selectedMatchDetail: details,
+          loadingMatchDetails: false,
+          loadingMatchDetail: false,
+        });
+        return details;
+      } catch (err) {
+        set({ loadingMatchDetails: false, loadingMatchDetail: false });
+        triggerErrorHaptic(get().hapticsEnabled);
+        get().pushToast({
+          type: "error",
+          title: "Could not load match details",
+          body: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+
+    clearMatchDetails: (): void => {
+      set({
+        selectedMatchDetails: null,
+        selectedMatchDetail: null,
+        loadingMatchDetails: false,
+        loadingMatchDetail: false,
+      });
+    },
+
+    // ---- Lobby & Matchmaking ----
+    createLobby: async (queueId: number): Promise<LobbyState | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const lobby = await get().rpc("lobby.create", { queueId });
+          set({ lobby });
+          return lobby;
+        },
+        "Failed to create lobby"
+      );
+    },
+
+    leaveLobby: async (): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({ lobby: null, searchState: null }),
+        () => get().rpc("lobby.leave"),
+        "Failed to leave lobby"
+      );
+    },
+
+    setPositions: async (
+      firstPreference: PositionPreference,
+      secondPreference: PositionPreference
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => {
+          if (!state.lobby) return {};
+          const localId = state.lobby.localMember.summonerId;
+          return {
+            lobby: {
+              ...state.lobby,
+              localMember: {
+                ...state.lobby.localMember,
+                firstPositionPreference: firstPreference,
+                secondPositionPreference: secondPreference,
+              },
+              members: state.lobby.members.map((m) =>
+                m.summonerId === localId
+                  ? {
+                      ...m,
+                      firstPositionPreference: firstPreference,
+                      secondPositionPreference: secondPreference,
+                    }
+                  : m
+              ),
+            },
+          };
+        },
+        () =>
+          get().rpc("lobby.setRoles", { firstPreference, secondPreference }),
+        "Failed to update lane preferences"
+      );
+    },
+
+    inviteToLobby: async (
+      toSummonerId: number
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const res = await get().rpc("lobby.invite", { toSummonerId });
+          get().pushToast({
+            type: "success",
+            title: "Lobby Invite Sent",
+          });
+          return res;
+        },
+        "Failed to send lobby invitation"
+      );
+    },
+
+    kickLobbyMember: async (
+      summonerId: number
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => {
+          if (!state.lobby) return {};
+          return {
+            lobby: {
+              ...state.lobby,
+              members: state.lobby.members.filter(
+                (m) => m.summonerId !== summonerId
+              ),
+            },
+          };
+        },
+        () => get().rpc("lobby.kick", { summonerId }),
+        "Failed to kick party member"
+      );
+    },
+
+    promoteLobbyMember: async (
+      summonerId: number
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => {
+          if (!state.lobby) return {};
+          return {
+            lobby: {
+              ...state.lobby,
+              localMember: {
+                ...state.lobby.localMember,
+                isLeader: state.lobby.localMember.summonerId === summonerId,
+              },
+              members: state.lobby.members.map((m) => ({
+                ...m,
+                isLeader: m.summonerId === summonerId,
+              })),
+            },
+          };
+        },
+        () => get().rpc("lobby.promote", { summonerId }),
+        "Failed to promote party leader"
+      );
+    },
+
+    respondPartyInvite: async (
+      invitationId: string,
+      accept: boolean
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          receivedInvitations: state.receivedInvitations.filter(
+            (inv) => inv.invitationId !== invitationId
+          ),
+        }),
+        () =>
+          accept
+            ? get().rpc("lobby.acceptInvitation", { invitationId })
+            : get().rpc("lobby.declineInvitation", { invitationId }),
+        accept ? "Failed to accept invite" : "Failed to decline invite"
+      );
+    },
+
+    startSearch: async (): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          searchState: state.searchState ?? {
+            searchState: "Searching",
+            timeInQueue: 0,
+            estimatedQueueTime: 60,
+            isCurrentlyInQueue: true,
+          },
+        }),
+        () => get().rpc("lobby.startQueue"),
+        "Failed to start matchmaking queue"
+      );
+    },
+
+    stopSearch: async (): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({ searchState: null }),
+        () => get().rpc("lobby.cancelQueue"),
+        "Failed to cancel matchmaking queue"
+      );
+    },
+
+    // ---- Ready Check & Bridge Settings ----
+    acceptReadyCheck: async (): Promise<{ ok: true } | null> => {
+      triggerImpactHaptic(get().hapticsEnabled);
+      return get().executeOptimistic(
+        (state) => ({
+          readyCheck: state.readyCheck
+            ? { ...state.readyCheck, playerResponse: "Accepted" }
+            : state.readyCheck,
+        }),
+        () => get().rpc("readyCheck.accept"),
+        "Failed to accept match"
+      );
+    },
+
+    declineReadyCheck: async (): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          readyCheck: state.readyCheck
+            ? { ...state.readyCheck, playerResponse: "Declined" }
+            : state.readyCheck,
+        }),
+        () => get().rpc("readyCheck.decline"),
+        "Failed to decline match"
+      );
+    },
+
+    setAutoAccept: async (
+      enabled: boolean,
+      delayMs?: number
+    ): Promise<BridgeSettings | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          settings: {
+            ...state.settings,
+            autoAccept: enabled,
+            ...(delayMs !== undefined ? { autoAcceptDelayMs: delayMs } : {}),
+          },
+        }),
+        async () => {
+          const updated = await get().rpc("settings.setAutoAccept", {
+            enabled,
+            ...(delayMs !== undefined ? { delayMs } : {}),
+          });
+          set({ settings: { ...updated } });
+          return updated;
+        },
+        "Failed to update Auto-Accept setting"
+      );
+    },
+
+    setLeagueInstallDir: async (
+      installDir: string | null
+    ): Promise<BridgeSettings | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          settings: {
+            ...state.settings,
+            leagueInstallDir: installDir ?? undefined,
+          },
+        }),
+        async () => {
+          const updated = await get().rpc("bridge.setLeagueInstallDir", {
+            installDir,
+          });
+          set({ settings: { ...updated } });
+          get().pushToast({
+            type: "success",
+            title: "Install Path Saved",
+          });
+          return updated;
+        },
+        "Failed to update League install directory"
+      );
+    },
+
+    // ---- Social & Chat ----
+    sendChatMessage: async (
+      conversationId: string,
+      body: string,
+      _toSummonerId?: number
+    ): Promise<ChatMessage | null> => {
+      const trimmed = body.trim();
+      if (!trimmed) return null;
+
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const sent = await get().rpc("social.sendMessage", {
+            conversationId,
+            body: trimmed,
+          });
+          set((state) => {
+            const existing = state.messagesByConversation[conversationId] ?? [];
+            const merged = dedupeMessages([...existing, sent]);
+            return {
+              messagesByConversation: {
+                ...state.messagesByConversation,
+                [conversationId]: merged,
+              },
+              conversations: state.conversations.map((c) =>
+                c.id === conversationId ? { ...c, lastMessage: sent } : c
+              ),
+            };
+          });
+          return sent;
+        },
+        "Failed to send message"
+      );
+    },
+
+    openConversation: async (
+      friendId: string
+    ): Promise<ChatConversation | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const conv = await get().rpc("social.openConversation", { friendId });
+          set((state) => {
+            const exists = state.conversations.some((c) => c.id === conv.id);
+            return {
+              conversations: exists
+                ? state.conversations.map((c) =>
+                    c.id === conv.id ? { ...c, ...conv } : c
+                  )
+                : [conv, ...state.conversations],
+            };
+          });
+          return conv;
+        },
+        "Failed to open conversation"
+      );
+    },
+
+    sendFriendRequest: async (
+      gameName: string,
+      tagLine: string
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const res = await get().rpc("social.sendFriendRequest", {
+            gameName: gameName.trim(),
+            tagLine: tagLine.trim().replace(/^#/, ""),
+          });
+          get().pushToast({
+            type: "success",
+            title: "Friend Request Sent",
+            body: `${gameName.trim()}#${tagLine.trim().replace(/^#/, "")}`,
+          });
+          return res;
+        },
+        "Failed to send friend request"
+      );
+    },
+
+    respondFriendRequest: async (
+      id: string,
+      accept: boolean
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          friendRequests: state.friendRequests.filter((r) => r.id !== id),
+        }),
+        () =>
+          accept
+            ? get().rpc("social.acceptFriendRequest", { id })
+            : get().rpc("social.declineFriendRequest", { id }),
+        accept
+          ? "Failed to accept friend request"
+          : "Failed to decline friend request"
+      );
+    },
+
+    removeFriend: async (id: string): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          friends: state.friends.filter((f) => f.id !== id && f.puuid !== id),
+        }),
+        () => get().rpc("social.removeFriend", { id }),
+        "Failed to remove friend"
+      );
+    },
+
+    blockPlayer: (async (
+      targetOrId:
+        | { summonerId?: number; puuid?: string; id?: string }
+        | number
+        | string,
+      puuid?: string
+    ): Promise<{ ok: true } | null> => {
+      const target: { summonerId?: number; puuid?: string; id?: string } =
+        typeof targetOrId === "number"
+          ? { summonerId: targetOrId, ...(puuid ? { puuid } : {}) }
+          : typeof targetOrId === "string"
+            ? { id: targetOrId, ...(puuid ? { puuid } : {}) }
+            : targetOrId;
+
+      return get().executeOptimistic(
+        (state) => ({
+          friends: state.friends.filter(
+            (f) =>
+              (target.id ? f.id !== target.id : true) &&
+              (target.puuid ? f.puuid !== target.puuid : true) &&
+              (target.summonerId !== undefined
+                ? f.summonerId !== target.summonerId
+                : true)
+          ),
+        }),
+        () => get().rpc("social.blockPlayer", target),
+        "Failed to block player"
+      );
+    }) as RiftStoreState["blockPlayer"],
+
+    unblockPlayer: async (id: string): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          blockedPlayers: state.blockedPlayers.filter(
+            (b) => b.id !== id && b.puuid !== id
+          ),
+        }),
+        () => get().rpc("social.unblockPlayer", { id }),
+        "Failed to unblock player"
+      );
+    },
+
+    // ---- Champion Select ----
+    hoverChampion: async (
+      actionId: number,
+      championId: number
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => {
+          if (!state.champSelect) return {};
+          return {
+            champSelect: {
+              ...state.champSelect,
+              actions: state.champSelect.actions.map((group) =>
+                group.map((a) =>
+                  a.id === actionId ? { ...a, championId } : a
+                )
+              ),
+            },
+          };
+        },
+        () => get().rpc("champSelect.hover", { actionId, championId }),
+        "Failed to hover champion"
+      );
+    },
+
+    completeChampSelectAction: async (
+      actionId: number,
+      championId?: number
+    ): Promise<{ ok: true } | null> => {
+      triggerImpactHaptic(get().hapticsEnabled);
+      const currentAction = get()
+        .champSelect?.actions.flat()
+        .find((a) => a.id === actionId);
+      const resolvedChampionId = championId ?? currentAction?.championId ?? 0;
+
+      return get().executeOptimistic(
+        (state) => {
+          if (!state.champSelect) return {};
+          return {
+            champSelect: {
+              ...state.champSelect,
+              actions: state.champSelect.actions.map((group) =>
+                group.map((a) =>
+                  a.id === actionId
+                    ? {
+                        ...a,
+                        championId: resolvedChampionId || a.championId,
+                        completed: true,
+                        isInProgress: false,
+                      }
+                    : a
+                )
+              ),
+            },
+          };
+        },
+        () => {
+          if (currentAction?.type === "ban") {
+            return get().rpc("champSelect.ban", {
+              actionId,
+              championId: resolvedChampionId,
+              completed: true,
+            });
+          }
+          return get().rpc("champSelect.lock", {
+            actionId,
+            championId: resolvedChampionId,
+          });
+        },
+        "Failed to lock in selection"
+      );
+    },
+
+    benchSwap: async (championId: number): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        () => get().rpc("champSelect.benchSwap", { championId }),
+        "Failed to swap bench champion"
+      );
+    },
+
+    rerollChampSelect: async (): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => {
+          if (!state.champSelect) return {};
+          return {
+            champSelect: {
+              ...state.champSelect,
+              rerollsRemaining: Math.max(
+                0,
+                state.champSelect.rerollsRemaining - 1
+              ),
+            },
+          };
+        },
+        () => get().rpc("champSelect.reroll"),
+        "Failed to reroll champion"
+      );
+    },
+
+    updateMySelection: async (
+      patch: ChampSelectSelectionUpdate
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => {
+          if (!state.champSelect) return {};
+          const localCell = state.champSelect.localPlayerCellId;
+          return {
+            champSelect: {
+              ...state.champSelect,
+              myTeam: state.champSelect.myTeam.map((member) =>
+                member.cellId === localCell
+                  ? {
+                      ...member,
+                      ...(patch.spell1Id !== undefined
+                        ? { spell1Id: patch.spell1Id }
+                        : {}),
+                      ...(patch.spell2Id !== undefined
+                        ? { spell2Id: patch.spell2Id }
+                        : {}),
+                      ...(patch.selectedSkinId !== undefined
+                        ? { selectedSkinId: patch.selectedSkinId }
+                        : {}),
+                      ...(patch.wardSkinId !== undefined
+                        ? { wardSkinId: patch.wardSkinId }
+                        : {}),
+                    }
+                  : member
+              ),
+            },
+          };
+        },
+        () => {
+          const hasSpells =
+            patch.spell1Id !== undefined && patch.spell2Id !== undefined;
+          const hasSkin = patch.selectedSkinId !== undefined;
+          const hasWard = patch.wardSkinId !== undefined;
+
+          if (hasSpells && !hasSkin && !hasWard) {
+            return get().rpc("champSelect.setSpells", {
+              spell1Id: patch.spell1Id as number,
+              spell2Id: patch.spell2Id as number,
+            });
+          }
+          if (hasSkin && !hasSpells && !hasWard) {
+            return get().rpc("champSelect.setSkin", {
+              skinId: patch.selectedSkinId as number,
+            });
+          }
+          if (hasWard && !hasSpells && !hasSkin) {
+            return get().rpc("champSelect.setWardSkin", {
+              wardSkinId: patch.wardSkinId as number,
+            });
+          }
+          return get().rpc<{ ok: true }>(
+            "champSelect.updateMySelection",
+            patch as Record<string, unknown>
+          );
+        },
+        "Failed to update Champion Select loadout"
+      );
+    },
+
+    handleChampSelectSwap: async (
+      kind: "trade" | "pickOrder" | "position",
+      id: number,
+      action: "request" | "accept" | "decline" | "cancel"
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        () => {
+          if (kind === "trade") {
+            if (action === "request") {
+              return get().rpc("champSelect.requestTrade", { tradeId: id });
+            }
+            if (action === "accept") {
+              return get().rpc("champSelect.acceptTrade", { tradeId: id });
+            }
+            if (action === "decline") {
+              return get().rpc("champSelect.declineTrade", { tradeId: id });
+            }
+            return get().rpc("champSelect.cancelTrade", { tradeId: id });
+          }
+          if (kind === "pickOrder") {
+            if (action === "request") {
+              return get().rpc("champSelect.requestPickOrderSwap", {
+                swapId: id,
+              });
+            }
+            if (action === "accept") {
+              return get().rpc("champSelect.acceptPickOrderSwap", {
+                swapId: id,
+              });
+            }
+            if (action === "decline") {
+              return get().rpc("champSelect.declinePickOrderSwap", {
+                swapId: id,
+              });
+            }
+            return get().rpc<{ ok: true }>("champSelect.swap", {
+              kind,
+              id,
+              action,
+            });
+          }
+          if (action === "request") {
+            return get().rpc("champSelect.requestPositionSwap", { swapId: id });
+          }
+          if (action === "accept") {
+            return get().rpc("champSelect.acceptPositionSwap", { swapId: id });
+          }
+          if (action === "decline") {
+            return get().rpc("champSelect.declinePositionSwap", { swapId: id });
+          }
+          return get().rpc<{ ok: true }>("champSelect.swap", {
+            kind,
+            id,
+            action,
+          });
+        },
+        "Swap request failed"
+      );
+    },
+
+    reportChampSelectPlayer: async (
+      payload: ChampSelectReportInput
+    ): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const res = await get().rpc<{ ok: true }>(
+            "champSelect.reportPlayer",
+            payload as unknown as Record<string, unknown>
+          );
+          get().pushToast({
+            type: "success",
+            title: "Player Report Submitted",
+          });
+          return res;
+        },
+        "Failed to submit report"
+      );
+    },
+
+    sendChampSelectChat: async (body: string): Promise<ChatMessage | null> => {
+      const trimmed = body.trim();
+      if (!trimmed) return null;
+
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const msg = await get().rpc("champSelect.sendChat", {
+            body: trimmed,
+          });
+          const cid = get().champSelect?.chatDetails?.multiUserChatId;
+          if (cid) {
+            set((state) => ({
+              messagesByConversation: {
+                ...state.messagesByConversation,
+                [cid]: dedupeMessages([
+                  ...(state.messagesByConversation[cid] ?? []),
+                  msg,
+                ]),
+              },
+            }));
+          }
+          return msg;
+        },
+        "Failed to send champion select message"
+      );
+    },
+
+    // ---- Runes ----
+    fetchRecommendedRunes: async (
+      championId: number,
+      position = "MIDDLE",
+      mapId = 11
+    ): Promise<RecommendedRunePage[]> => {
+      try {
+        const recommended = await get().rpc<RecommendedRunePage[]>(
+          "runes.getRecommended",
+          { championId, position, mapId }
+        );
+        const list = Array.isArray(recommended) ? recommended : [];
+        set({ recommendedRunePages: list });
+        return list;
+      } catch (err) {
+        get().pushToast({
+          type: "error",
+          title: "Could not load recommended runes",
+          body: err instanceof Error ? err.message : String(err),
+        });
+        return [];
+      }
+    },
+
+    selectRunePage: async (pageId: number): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          currentRunePageId: pageId,
+          runePages: state.runePages.map((p) => ({
+            ...p,
+            current: p.id === pageId,
+          })),
+        }),
+        () => get().rpc("runes.setCurrentPage", { pageId }),
+        "Failed to select rune page"
+      );
+    },
+
+    saveRunePage: async (
+      page: SaveRunePagePayload
+    ): Promise<RunePage | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const saved =
+            page.id !== undefined
+              ? await get().rpc("runes.updatePage", {
+                  pageId: page.id,
+                  name: page.name,
+                  primaryStyleId: page.primaryStyleId,
+                  subStyleId: page.subStyleId,
+                  selectedPerkIds: page.selectedPerkIds,
+                  current: page.current ?? true,
+                })
+              : await get().rpc("runes.createPage", {
+                  name: page.name,
+                  primaryStyleId: page.primaryStyleId,
+                  subStyleId: page.subStyleId,
+                  selectedPerkIds: page.selectedPerkIds,
+                  current: page.current ?? true,
+                });
+
+          set((state) => {
+            const exists = state.runePages.some((p) => p.id === saved.id);
+            const nextPages = exists
+              ? state.runePages.map((p) =>
+                  p.id === saved.id
+                    ? saved
+                    : saved.current
+                      ? { ...p, current: false }
+                      : p
+                )
+              : [
+                  ...state.runePages.map((p) =>
+                    saved.current ? { ...p, current: false } : p
+                  ),
+                  saved,
+                ];
+            return {
+              runePages: nextPages,
+              currentRunePageId: saved.current
+                ? saved.id
+                : state.currentRunePageId,
+            };
+          });
+
+          get().pushToast({
+            type: "success",
+            title: "Rune Page Saved",
+            body: saved.name,
+          });
+          return saved;
+        },
+        "Failed to save rune page"
+      );
+    },
+
+    deleteRunePage: async (pageId: number): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        (state) => {
+          const nextPages = state.runePages.filter((p) => p.id !== pageId);
+          return {
+            runePages: nextPages,
+            currentRunePageId:
+              state.currentRunePageId === pageId
+                ? (nextPages[0]?.id ?? null)
+                : state.currentRunePageId,
+          };
+        },
+        () => get().rpc("runes.deletePage", { pageId }),
+        "Failed to delete rune page"
+      );
+    },
+
+    // ---- Cosmetics ----
+    setWardSkin: async (
+      wardSkinId: number
+    ): Promise<{ equippedWardSkinId: number } | null> => {
+      return get().executeOptimistic(
+        () => ({ equippedWardSkinId: wardSkinId }),
+        async () => {
+          const res = await get().rpc("cosmetics.setWardSkin", { wardSkinId });
+          set({ equippedWardSkinId: res.equippedWardSkinId });
+          return res;
+        },
+        "Failed to equip ward skin"
+      );
+    },
+
+    setEmoteWheel: async (
+      wheel: Partial<Record<EmoteWheelSlot, number | null>>
+    ): Promise<{ emoteWheel: Record<EmoteWheelSlot, number | null> } | null> => {
+      return get().executeOptimistic(
+        (state) => ({
+          emoteWheel: { ...state.emoteWheel, ...wheel },
+        }),
+        async () => {
+          const res = await get().rpc("cosmetics.setEmoteWheel", { wheel });
+          set({
+            emoteWheel: { ...createEmptyEmoteWheel(), ...res.emoteWheel },
+          });
+          return res;
+        },
+        "Failed to update emote wheel"
+      );
+    },
+  };
+});

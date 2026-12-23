@@ -1,0 +1,19 @@
+{
+  "name": "riftlink-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RiftLink: Cross-platform League of Legends Remote Controller (Windows Desktop LCU Bridge, Cloud Relay & Mobile App/PWA)",
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build",
+    "build:web": "pnpm --filter @riftlink/mobile build:web",
+    "build:binary": "pnpm --filter @riftlink/desktop-bridge build:binary",
+    "dev:mock": "pnpm --filter @riftlink/desktop-bridge dev:mock"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

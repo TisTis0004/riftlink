@@ -1,0 +1,21 @@
+node_modules/
+.tools/
+dist/
+dist-web/
+*.tsbuildinfo
+.expo/
+.vite/
+coverage/
+.DS_Store
+Thumbs.db
+
+# Capacitor Android build artifacts & secrets
+apps/mobile/android/.gradle/
+apps/mobile/android/build/
+apps/mobile/android/app/build/
+apps/mobile/android/app/src/main/assets/public/
+apps/mobile/android/local.properties
+apps/mobile/android/.idea/
+apps/mobile/android/capacitor-cordova-android-plugins/build/
+*.keystore
+*.jks

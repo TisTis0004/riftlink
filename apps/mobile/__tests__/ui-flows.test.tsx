@@ -1,0 +1,548 @@
+import React from "react";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import NodeWebSocket from "ws";
+import { DesktopBridge } from "@riftlink/desktop-bridge";
+import { cdnAssets } from "@riftlink/shared";
+import { App } from "../src/App";
+import { setConnectionFactory, useRiftStore } from "../src/state/store";
+import {
+  RiftLinkConnection,
+  type WebSocketConstructorLike,
+} from "../src/transport/connection";
+
+// Polyfills for React Native Web under jsdom
+if (typeof window !== "undefined") {
+  if (!window.matchMedia) {
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: (query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+
+  if (typeof window.ResizeObserver === "undefined") {
+    class MockResizeObserver {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    Object.defineProperty(window, "ResizeObserver", {
+      writable: true,
+      configurable: true,
+      value: MockResizeObserver,
+    });
+    Object.defineProperty(globalThis, "ResizeObserver", {
+      writable: true,
+      configurable: true,
+      value: MockResizeObserver,
+    });
+  }
+}
+
+describe("ui-flows: full end-to-end RiftLink mobile journey against live DesktopBridge + MockLcuServer", () => {
+  let bridge: DesktopBridge;
+
+  beforeAll(async () => {
+    // Keep CDN hydration fast and deterministic offline in tests
+    vi.spyOn(cdnAssets, "hydrate").mockImplementation(async () =>
+      cdnAssets.getState()
+    );
+
+    bridge = new DesktopBridge({
+      bridgeName: "Hextech-PC",
+      lanPort: 0,
+      mockLcu: true,
+      disableConfigPersistence: true,
+    });
+    await bridge.start();
+  }, 15_000);
+
+  afterEach(() => {
+    cleanup();
+    useRiftStore.getState().disconnectAndUnpair();
+    setConnectionFactory(null);
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.clear();
+    }
+    bridge.getMockLcu()?.resetToNone();
+  });
+
+  afterAll(async () => {
+    useRiftStore.getState().disconnectAndUnpair();
+    setConnectionFactory(null);
+    if (bridge) {
+      await bridge.stop();
+    }
+    vi.restoreAllMocks();
+  });
+
+  it(
+    "completes full user journey: Pairing -> Profile/OP.gg -> Lobby/Invites -> Social/DM/Requests -> Settings -> ReadyCheck -> ChampSelect & all 4 Loadout Sheets",
+    async () => {
+      // Wire real RiftLinkConnection with Node ws WebSocket
+      setConnectionFactory(
+        (callbacks) =>
+          new RiftLinkConnection(callbacks, {
+            WebSocketCtor: NodeWebSocket as unknown as WebSocketConstructorLike,
+            lanProbeTimeoutMs: 2500,
+            pingIntervalMs: 60_000,
+          })
+      );
+
+      // Build pairing URL using live bridge credentials (and guaranteed loopback LAN URL)
+      const pairingUrl = bridge.getPairingUrl();
+      const mockLcu = bridge.getMockLcu();
+      expect(mockLcu).not.toBeNull();
+
+      render(<App />);
+
+      // =========================================================================
+      // 1. PAIRING & 2-HOP CONNECTION BAR
+      // =========================================================================
+      expect(screen.getByTestId("pairing-screen")).toBeTruthy();
+
+      const pairInput = screen.getByTestId("pair-input");
+      fireEvent.change(pairInput, { target: { value: pairingUrl } });
+      fireEvent.click(screen.getByTestId("pair-submit-btn"));
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId("app-paired-shell")).toBeTruthy();
+          expect(screen.getByTestId("connection-bar")).toBeTruthy();
+        },
+        { timeout: 6000 }
+      );
+
+      expect(screen.getByTestId("connection-hop-1").textContent).toContain(
+        "LAN"
+      );
+      expect(screen.getByTestId("connection-hop-2").textContent).toContain(
+        "Mock LCU"
+      );
+      expect(useRiftStore.getState().summoner?.gameName).toBe("HextechPilot");
+
+      // =========================================================================
+      // 2. PROFILE & OP.GG ANALYTICS + 10-PLAYER BREAKDOWN SHEET
+      // =========================================================================
+      fireEvent.click(screen.getByTestId("nav-tab-profile"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("profile-screen")).toBeTruthy();
+      });
+
+      const profileEl = screen.getByTestId("profile-screen");
+      expect(profileEl.textContent).toContain("HextechPilot");
+      expect(profileEl.textContent).toContain("DIAMOND");
+      expect(profileEl.textContent).toContain("EMERALD");
+      expect(screen.getByTestId("profile-analytics-card")).toBeTruthy();
+      expect(
+        screen.getByTestId("profile-analytics-card").textContent
+      ).toContain("WINRATE");
+
+      const firstGame = useRiftStore.getState().matchHistory[0];
+      expect(firstGame).toBeDefined();
+
+      fireEvent.click(screen.getByTestId(`match-card-${firstGame.gameId}`));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("match-breakdown-sheet")).toBeTruthy();
+        expect(
+          screen.getByTestId("match-breakdown-sheet").textContent
+        ).toContain("BLUE TEAM");
+        expect(
+          screen.getByTestId("match-breakdown-sheet").textContent
+        ).toContain("RED TEAM");
+      });
+
+      fireEvent.click(screen.getByTestId("match-breakdown-sheet-close"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("match-breakdown-sheet")).toBeNull();
+      });
+
+      // =========================================================================
+      // 3. LOBBY, LANE PREFERENCES, QUEUE START/CANCEL & INCOMING PARTY INVITES
+      // =========================================================================
+      fireEvent.click(screen.getByTestId("nav-tab-lobby"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("lobby-screen")).toBeTruthy();
+        expect(screen.getByTestId("create-lobby-420")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("create-lobby-420"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("active-lobby-section")).toBeTruthy();
+        expect(screen.getByTestId("position-selector-section")).toBeTruthy();
+      });
+
+      // Select Primary (Mid) and Secondary (Top) lanes
+      fireEvent.click(screen.getByTestId("primary-pos-MIDDLE"));
+      fireEvent.click(screen.getByTestId("secondary-pos-TOP"));
+
+      await waitFor(() => {
+        const lm = useRiftStore.getState().lobby?.localMember;
+        expect(lm?.firstPositionPreference).toBe("MIDDLE");
+        expect(lm?.secondPositionPreference).toBe("TOP");
+      });
+
+      // Start queue -> Cancel queue
+      fireEvent.click(screen.getByTestId("find-match-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("cancel-queue-btn")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("cancel-queue-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("find-match-btn")).toBeTruthy();
+      });
+
+      // Trigger incoming party invite from Mock LCU and respond via banner
+      mockLcu!.triggerIncomingPartyInvite("ShadowBlade", 420);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("party-invite-banner")).toBeTruthy();
+        expect(
+          screen.getByTestId("party-invite-banner").textContent
+        ).toContain("ShadowBlade");
+      });
+
+      fireEvent.click(screen.getByTestId("party-invite-decline-btn"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("party-invite-banner")).toBeNull();
+      });
+
+      // =========================================================================
+      // 4. SOCIAL: GROUPED FRIENDS, REAL-TIME DM CHAT & FRIEND REQUESTS
+      // =========================================================================
+      fireEvent.click(screen.getByTestId("nav-tab-social"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("social-screen")).toBeTruthy();
+        expect(screen.getByTestId("friends-group-inGame")).toBeTruthy();
+        expect(screen.getByTestId("friends-group-online")).toBeTruthy();
+        expect(screen.getByTestId("friends-group-offline")).toBeTruthy();
+      });
+
+      // Open DM chat with ShadowBlade and send a live message
+      fireEvent.click(
+        screen.getByTestId("chat-friend-friend-shadowblade@na1.pvp.net")
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dm-chat-sheet")).toBeTruthy();
+      });
+
+      fireEvent.change(screen.getByTestId("dm-input"), {
+        target: { value: "Ready for Diamond promos!" },
+      });
+      fireEvent.click(screen.getByTestId("dm-send-btn"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("dm-chat-sheet").textContent).toContain(
+          "Ready for Diamond promos!"
+        );
+      });
+
+      fireEvent.click(screen.getByTestId("dm-chat-sheet-close"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("dm-chat-sheet")).toBeNull();
+      });
+
+      // Switch to Requests tab and send a Riot ID friend request
+      fireEvent.click(screen.getByTestId("social-tab-requests"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("requests-tab-content")).toBeTruthy();
+      });
+
+      fireEvent.change(screen.getByTestId("add-friend-input"), {
+        target: { value: "Faker#KR1" },
+      });
+      fireEvent.click(screen.getByTestId("add-friend-btn"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("add-friend-hint").textContent).toContain(
+          "Faker #KR1"
+        );
+        expect(
+          useRiftStore
+            .getState()
+            .friendRequests.some(
+              (r) => r.gameName === "Faker" && r.gameTag === "KR1"
+            )
+        ).toBe(true);
+      });
+
+      // =========================================================================
+      // 5. SETTINGS & AUTO-ACCEPT BRIDGE SYNC
+      // =========================================================================
+      fireEvent.click(screen.getByTestId("nav-tab-settings"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("settings-screen")).toBeTruthy();
+      });
+
+      const autoAcceptToggle = screen.getByTestId("auto-accept-toggle");
+      const autoAcceptInput =
+        autoAcceptToggle.querySelector("input") ?? autoAcceptToggle;
+      fireEvent.click(autoAcceptInput);
+
+      await waitFor(() => {
+        expect(useRiftStore.getState().settings.autoAccept).toBe(true);
+        expect(bridge.getStatus().settings.autoAccept).toBe(true);
+      });
+
+      // Turn Auto-Accept back off so we can interactively test ReadyCheckModal Accept
+      fireEvent.click(autoAcceptInput);
+      await waitFor(() => {
+        expect(useRiftStore.getState().settings.autoAccept).toBe(false);
+        expect(bridge.getStatus().settings.autoAccept).toBe(false);
+      });
+
+      // =========================================================================
+      // 6. GLOBAL READY CHECK MODAL -> ACCEPT -> AUTO-TRANSITION TO CHAMP SELECT
+      // =========================================================================
+      mockLcu!.triggerReadyCheck();
+
+      await waitFor(() => {
+        expect(screen.getByTestId("ready-check-modal")).toBeTruthy();
+        expect(screen.getByTestId("ready-check-accept-btn")).toBeTruthy();
+        expect(screen.getByTestId("ready-check-decline-btn")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("ready-check-accept-btn"));
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId("champ-select-screen")).toBeTruthy();
+        },
+        { timeout: 5000 }
+      );
+
+      // =========================================================================
+      // 7. REAL-TIME CHAMPION SELECT & ALL 4 LOADOUT BOTTOM SHEETS
+      // =========================================================================
+      expect(screen.getByTestId("champ-select-phase-title").textContent).toBe(
+        "YOUR TURN TO BAN"
+      );
+
+      // Verify banned (Zed 238, Yasuo 157) and picked (Lee Sin 64, Aatrox 266) cells are disabled
+      const zedCell = screen.getByTestId("champ-cell-238");
+      const aatroxCell = screen.getByTestId("champ-cell-266");
+      expect(zedCell.getAttribute("aria-disabled")).toBe("true");
+      expect(zedCell.textContent).toContain("BANNED");
+      expect(aatroxCell.getAttribute("aria-disabled")).toBe("true");
+      expect(aatroxCell.textContent).toContain("PICKED");
+
+      // Filter by MIDDLE role and search "Akali"
+      fireEvent.click(screen.getByTestId("role-tab-MIDDLE"));
+      fireEvent.change(screen.getByTestId("champ-search-input"), {
+        target: { value: "Akali" },
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("champ-cell-84")).toBeTruthy();
+      });
+
+      // Hover & Ban Akali (84)
+      fireEvent.click(screen.getByTestId("champ-cell-84"));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("champ-select-primary-cta").textContent
+        ).toContain("BAN AKALI");
+      });
+      fireEvent.click(screen.getByTestId("champ-select-primary-cta"));
+
+      // Ban completes -> Pick action unlocks!
+      await waitFor(() => {
+        expect(screen.getByTestId("champ-select-phase-title").textContent).toBe(
+          "YOUR TURN TO PICK"
+        );
+      });
+
+      // Search "Ahri", hover & Lock In Ahri (103)
+      fireEvent.change(screen.getByTestId("champ-search-input"), {
+        target: { value: "Ahri" },
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("champ-cell-103")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("champ-cell-103"));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("champ-select-primary-cta").textContent
+        ).toContain("LOCK IN AHRI");
+      });
+      fireEvent.click(screen.getByTestId("champ-select-primary-cta"));
+
+      await waitFor(() => {
+        const localMember = useRiftStore
+          .getState()
+          .champSelect?.myTeam.find(
+            (m) => m.cellId === useRiftStore.getState().champSelect?.localPlayerCellId
+          );
+        expect(localMember?.championId).toBe(103);
+        expect(useRiftStore.getState().skinCarousel.length).toBeGreaterThan(0);
+      });
+
+      // Trigger incoming Pick Order Swap and Accept it
+      mockLcu!.triggerIncomingSwapRequest("pickOrder");
+
+      await waitFor(() => {
+        expect(screen.getByTestId("incoming-swap-banner")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("swap-accept-btn"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("incoming-swap-banner")).toBeNull();
+      });
+
+      // --- Sheet 1: Spells Sheet (Swap D <-> F) ---
+      const spellsBefore = useRiftStore
+        .getState()
+        .champSelect?.myTeam.find((m) => m.cellId === 2);
+      const origSpell1 = spellsBefore?.spell1Id ?? 4;
+      const origSpell2 = spellsBefore?.spell2Id ?? 14;
+
+      fireEvent.click(screen.getByTestId("open-spells-sheet"));
+      await waitFor(() => {
+        expect(screen.getByTestId("spells-sheet")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("swap-spells-df-btn"));
+      await waitFor(() => {
+        const after = useRiftStore
+          .getState()
+          .champSelect?.myTeam.find((m) => m.cellId === 2);
+        expect(after?.spell1Id).toBe(origSpell2);
+        expect(after?.spell2Id).toBe(origSpell1);
+      });
+
+      fireEvent.click(screen.getByTestId("spells-sheet-close"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("spells-sheet")).toBeNull();
+      });
+
+      // --- Sheet 2: Runes Sheet (Recommended + Custom Builder Save) ---
+      fireEvent.click(screen.getByTestId("open-runes-sheet"));
+      await waitFor(() => {
+        expect(screen.getByTestId("runes-sheet")).toBeTruthy();
+        expect(screen.getByTestId("equip-recommended-0")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("equip-recommended-0"));
+      await waitFor(() => {
+        const activeId = useRiftStore.getState().currentRunePageId;
+        const activePage = useRiftStore
+          .getState()
+          .runePages.find((p) => p.id === activeId);
+        expect(activePage?.name).toContain("Ahri");
+      });
+
+      // Switch to Builder tab and save a custom named rune page
+      fireEvent.click(screen.getByTestId("runes-tab-builder"));
+      await waitFor(() => {
+        expect(screen.getByTestId("rune-page-name-input")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("new-rune-page-btn"));
+      fireEvent.change(screen.getByTestId("rune-page-name-input"), {
+        target: { value: "QA Custom Ahri Page" },
+      });
+      fireEvent.click(screen.getByTestId("save-rune-page-btn"));
+
+      await waitFor(() => {
+        expect(
+          useRiftStore
+            .getState()
+            .runePages.some((p) => p.name === "QA Custom Ahri Page")
+        ).toBe(true);
+      });
+
+      fireEvent.click(screen.getByTestId("runes-sheet-close"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("runes-sheet")).toBeNull();
+      });
+
+      // --- Sheet 3: Skins Sheet (Owned vs Locked + Equip Owned Skin) ---
+      fireEvent.click(screen.getByTestId("open-skins-sheet"));
+      await waitFor(() => {
+        expect(screen.getByTestId("skins-sheet")).toBeTruthy();
+        expect(screen.getByTestId("skin-card-103001")).toBeTruthy();
+        expect(screen.getByTestId("skin-card-103002")).toBeTruthy();
+      });
+
+      const ownedSkinCard = screen.getByTestId("skin-card-103001");
+      const lockedSkinCard = screen.getByTestId("skin-card-103002");
+      expect(ownedSkinCard.textContent).toContain("OWNED");
+      expect(lockedSkinCard.textContent).toContain("LOCKED");
+      expect(lockedSkinCard.getAttribute("aria-disabled")).toBe("true");
+
+      fireEvent.click(ownedSkinCard);
+      await waitFor(() => {
+        const localMember = useRiftStore
+          .getState()
+          .champSelect?.myTeam.find((m) => m.cellId === 2);
+        expect(localMember?.selectedSkinId).toBe(103001);
+      });
+
+      fireEvent.click(screen.getByTestId("skins-sheet-close"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("skins-sheet")).toBeNull();
+      });
+
+      // --- Sheet 4: Cosmetics Sheet (Ward Skin + Emote Wheel) ---
+      fireEvent.click(screen.getByTestId("open-cosmetics-sheet"));
+      await waitFor(() => {
+        expect(screen.getByTestId("cosmetics-sheet")).toBeTruthy();
+        expect(screen.getByTestId("ward-skin-194")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("ward-skin-194"));
+      await waitFor(() => {
+        expect(useRiftStore.getState().equippedWardSkinId).toBe(194);
+        expect(
+          screen.getByTestId("ward-skin-194").getAttribute("aria-disabled")
+        ).not.toBe("true");
+      });
+
+      fireEvent.click(screen.getByTestId("cosmetics-tab-emotes"));
+      await waitFor(() => {
+        expect(screen.getByTestId("emote-slot-TOP")).toBeTruthy();
+        expect(screen.getByTestId("emote-option-3005")).toBeTruthy();
+        expect(
+          screen.getByTestId("emote-option-3005").getAttribute("aria-disabled")
+        ).not.toBe("true");
+      });
+
+      fireEvent.click(screen.getByTestId("emote-slot-TOP"));
+      await waitFor(() => {
+        expect(screen.getByTestId("cosmetics-sheet").textContent).toContain(
+          "Slot: Top"
+        );
+      });
+      fireEvent.click(screen.getByTestId("emote-option-3005"));
+
+      await waitFor(() => {
+        expect(useRiftStore.getState().emoteWheel.TOP).toBe(3005);
+      });
+
+      fireEvent.click(screen.getByTestId("cosmetics-sheet-close"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("cosmetics-sheet")).toBeNull();
+      });
+    },
+    30_000
+  );
+});

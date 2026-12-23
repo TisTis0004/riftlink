@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$ROOT/.tools/node/bin:$ROOT/.tools/bun:/usr/local/bin:/usr/bin"
+export NPM_CONFIG_CACHE="$ROOT/.tools/npm-cache"
+export npm_config_store_dir="$ROOT/.tools/pnpm-store"
+export npm_config_cache_dir="$ROOT/.tools/pnpm-cache"
+export npm_config_state_dir="$ROOT/.tools/pnpm-state"
+export COREPACK_HOME="$ROOT/.tools/corepack"
+export PNPM_HOME="$ROOT/.tools/pnpm-home"
+export BUN_INSTALL_CACHE_DIR="$ROOT/.tools/bun-cache"
+export XDG_CACHE_HOME="$ROOT/.tools/cache"
+export XDG_CONFIG_HOME="$ROOT/.tools/config"
+exec "$ROOT/.tools/node/bin/pnpm" "$@"

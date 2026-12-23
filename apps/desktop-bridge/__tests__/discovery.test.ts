@@ -1,0 +1,409 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  LcuDiscoveryWatcher,
+  discoverLcuCredentials,
+  parseLeagueUxCommandLine,
+  parseLockfileContent,
+  parsePowerShellCimOutput,
+  parseRiotProductSettingsYaml,
+  parseWmicCsvOutput,
+  type CommandRunner,
+  type FsAdapter,
+} from "../src/discovery.js";
+
+function createMemoryFs(files: Record<string, string>): FsAdapter {
+  const normalized = new Map<string, string>();
+  for (const [k, v] of Object.entries(files)) {
+    normalized.set(k.toLowerCase(), v);
+  }
+  return {
+    existsSync: (p: string) => normalized.has(p.toLowerCase()),
+    readFileSync: (p: string) => {
+      const found = normalized.get(p.toLowerCase());
+      if (found === undefined) {
+        throw new Error(`ENOENT: ${p}`);
+      }
+      return found;
+    },
+  };
+}
+
+describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metadata & lockfile)", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  describe("parsePowerShellCimOutput & parseLeagueUxCommandLine", () => {
+    it("parses single JSON object with UTF-8 BOM and extracts --app-port & --remoting-auth-token", () => {
+      const singleJson =
+        '\uFEFF{"ProcessId":14820,"ExecutablePath":"C:\\\\Riot Games\\\\League of Legends\\\\LeagueClientUx.exe","CommandLine":"\\"C:\\\\Riot Games\\\\League of Legends\\\\LeagueClientUx.exe\\" \\"--riotclient-auth-token=rcTok\\" \\"--remoting-auth-token=AbC_123-xyz==\\" \\"--app-port=54321\\" \\"--install-directory=C:\\\\Riot Games\\\\League of Legends\\""}';
+
+      const entries = parsePowerShellCimOutput(singleJson);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toEqual({
+        processId: 14820,
+        executablePath: "C:\\Riot Games\\League of Legends\\LeagueClientUx.exe",
+        commandLine: expect.stringContaining("--app-port=54321"),
+      });
+
+      const creds = parseLeagueUxCommandLine(
+        entries[0].commandLine!,
+        entries[0].processId,
+        "powershell"
+      );
+      expect(creds).toEqual({
+        pid: 14820,
+        port: 54321,
+        password: "AbC_123-xyz==",
+        protocol: "https",
+        source: "powershell",
+        installDir: "C:\\Riot Games\\League of Legends",
+      });
+    });
+
+    it("parses JSON array output from PowerShell CIM (multiple LeagueClientUx processes)", () => {
+      const arrayJson = JSON.stringify([
+        {
+          ProcessId: 1001,
+          ExecutablePath: "C:\\Riot Games\\League of Legends\\LeagueClientUx.exe",
+          CommandLine: "LeagueClientUx.exe --type=renderer --no-sandbox",
+        },
+        {
+          ProcessId: 1002,
+          ExecutablePath: "C:\\Riot Games\\League of Legends\\LeagueClientUx.exe",
+          CommandLine:
+            'LeagueClientUx.exe --remoting-auth-token="Token_999" --app-port="61234" --install-directory="D:\\Games\\LoL"',
+        },
+      ]);
+
+      const entries = parsePowerShellCimOutput(arrayJson);
+      expect(entries).toHaveLength(2);
+      expect(entries[1].processId).toBe(1002);
+
+      const creds = parseLeagueUxCommandLine(
+        entries[1].commandLine!,
+        entries[1].processId,
+        "powershell"
+      );
+      expect(creds).toEqual({
+        pid: 1002,
+        port: 61234,
+        password: "Token_999",
+        protocol: "https",
+        source: "powershell",
+        installDir: "D:\\Games\\LoL",
+      });
+    });
+  });
+
+  describe("Windows UAC-elevated LeagueClientUx.exe fallback", () => {
+    it("falls back seamlessly to ExecutablePath adjacent lockfile when CommandLine is empty due to UAC elevation", async () => {
+      const psOutput = JSON.stringify({
+        ProcessId: 22014,
+        ExecutablePath: "D:\\Games\\League of Legends\\LeagueClientUx.exe",
+        CommandLine: "",
+      });
+
+      const commandRunner: CommandRunner = vi.fn(async (cmd) => {
+        if (cmd === "powershell.exe") {
+          return { stdout: psOutput, stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "should not be needed", exitCode: 1 };
+      });
+
+      const fsAdapter = createMemoryFs({
+        "D:\\Games\\League of Legends\\lockfile":
+          "LeagueClient:22014:58910:UacFallbackSecret_77:https",
+      });
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        commandRunner,
+        fsAdapter,
+      });
+
+      expect(creds).toEqual({
+        pid: 22014,
+        port: 58910,
+        password: "UacFallbackSecret_77",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "D:\\Games\\League of Legends",
+      });
+      // PowerShell alone resolved via ExecutablePath -> lockfile without needing WMIC
+      expect(commandRunner).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("Windows WMIC fallback (/VALUE and /FORMAT:CSV with CRLF)", () => {
+    it("parses WMIC /VALUE output with CRLF line endings", () => {
+      const wmicValue = [
+        "\r\n",
+        "CommandLine=\"C:\\Riot Games\\League of Legends\\LeagueClientUx.exe\" \"--remoting-auth-token=WmicValTok_1\" \"--app-port=51111\"\r\n",
+        "ExecutablePath=C:\\Riot Games\\League of Legends\\LeagueClientUx.exe\r\n",
+        "ProcessId=4410\r\n",
+        "\r\n",
+      ].join("");
+
+      const entries = parseWmicCsvOutput(wmicValue);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toEqual({
+        processId: 4410,
+        executablePath: "C:\\Riot Games\\League of Legends\\LeagueClientUx.exe",
+        commandLine: expect.stringContaining("--remoting-auth-token=WmicValTok_1"),
+      });
+    });
+
+    it("parses WMIC /FORMAT:CSV output with CRLF and commas inside CommandLine", () => {
+      const wmicCsv = [
+        "Node,CommandLine,ExecutablePath,ProcessId\r\n",
+        'GAMING-PC,"C:\\Games\\League of Legends\\LeagueClientUx.exe" --flags=a,b,c --remoting-auth-token=CsvTok_42 --app-port=52222,C:\\Games\\League of Legends\\LeagueClientUx.exe,8821\r\n',
+      ].join("");
+
+      const entries = parseWmicCsvOutput(wmicCsv);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toEqual({
+        processId: 8821,
+        executablePath: "C:\\Games\\League of Legends\\LeagueClientUx.exe",
+        commandLine: expect.stringContaining("--flags=a,b,c"),
+      });
+
+      const creds = parseLeagueUxCommandLine(
+        entries[0].commandLine!,
+        entries[0].processId,
+        "wmic"
+      );
+      expect(creds).toMatchObject({
+        pid: 8821,
+        port: 52222,
+        password: "CsvTok_42",
+        source: "wmic",
+      });
+    });
+
+    it("falls back to WMIC when PowerShell fails on Windows", async () => {
+      const commandRunner: CommandRunner = vi.fn(async (cmd) => {
+        if (cmd === "powershell.exe") {
+          return { stdout: "", stderr: "PowerShell restricted", exitCode: 1 };
+        }
+        if (cmd === "wmic") {
+          return {
+            stdout:
+              "CommandLine=LeagueClientUx.exe --remoting-auth-token=FallbackWmic99 --app-port=53333\r\nExecutablePath=C:\\Riot Games\\League of Legends\\LeagueClientUx.exe\r\nProcessId=9123\r\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 1 };
+      });
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        commandRunner,
+        fsAdapter: createMemoryFs({}),
+      });
+
+      expect(creds).toEqual({
+        pid: 9123,
+        port: 53333,
+        password: "FallbackWmic99",
+        protocol: "https",
+        source: "wmic",
+        installDir: "C:\\Riot Games\\League of Legends",
+      });
+    });
+  });
+
+  describe("Riot product_settings.yaml, customInstallDir, drive fallbacks & 0-byte resilience", () => {
+    const failingRunner: CommandRunner = async () => ({
+      stdout: "",
+      stderr: "unavailable",
+      exitCode: 1,
+    });
+
+    it("resolves custom install directory from Riot Client league_of_legends.live.product_settings.yaml", async () => {
+      const yamlContent = [
+        "product_install_full_path: \"F:/RiotCustom/League of Legends\"",
+        "product_install_root: \"F:/RiotCustom\"",
+      ].join("\n");
+
+      expect(parseRiotProductSettingsYaml(yamlContent)).toBe(
+        "F:/RiotCustom/League of Legends"
+      );
+
+      const fsAdapter = createMemoryFs({
+        "C:\\ProgramData\\Riot Games\\Metadata\\league_of_legends.live\\league_of_legends.live.product_settings.yaml":
+          yamlContent,
+        "F:\\RiotCustom\\League of Legends\\lockfile":
+          "LeagueClient:7777:55512:YamlResolvedToken:https",
+      });
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        commandRunner: failingRunner,
+        fsAdapter,
+        env: { PROGRAMDATA: "C:\\ProgramData" },
+      });
+
+      expect(creds).toEqual({
+        pid: 7777,
+        port: 55512,
+        password: "YamlResolvedToken",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "F:\\RiotCustom\\League of Legends",
+      });
+    });
+
+    it("falls back to C:\\Riot Games\\League of Legends\\lockfile when metadata is absent", async () => {
+      const fsAdapter = createMemoryFs({
+        "C:\\Riot Games\\League of Legends\\lockfile":
+          "\uFEFFLeagueClient:3311:50444:DefaultDriveTok:https\r\n",
+      });
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        commandRunner: failingRunner,
+        fsAdapter,
+        env: { PROGRAMDATA: "C:\\ProgramData" },
+      });
+
+      expect(creds).toEqual({
+        pid: 3311,
+        port: 50444,
+        password: "DefaultDriveTok",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "C:\\Riot Games\\League of Legends",
+      });
+    });
+
+    it("prioritizes user-selected customInstallDir over Riot metadata and default drives", async () => {
+      const fsAdapter = createMemoryFs({
+        "G:\\MyLeague\\lockfile": "LeagueClient:8888:56001:CustomDirToken:https",
+        "C:\\Riot Games\\League of Legends\\lockfile":
+          "LeagueClient:9999:56002:DefaultDriveToken:https",
+      });
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        customInstallDir: "G:\\MyLeague",
+        commandRunner: failingRunner,
+        fsAdapter,
+      });
+
+      expect(creds).toEqual({
+        pid: 8888,
+        port: 56001,
+        password: "CustomDirToken",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "G:\\MyLeague",
+      });
+    });
+
+    it("handles 0-byte transient and partially written lockfiles without throwing", async () => {
+      expect(parseLockfileContent("")).toBeNull();
+      expect(parseLockfileContent("   \r\n")).toBeNull();
+      expect(parseLockfileContent("LeagueClient:1234")).toBeNull();
+      expect(parseLockfileContent("LeagueClient:abc:50000:pw:https")).toBeNull();
+      expect(parseLockfileContent("LeagueClient:1234:99999:pw:https")).toBeNull();
+
+      // 0-byte lockfile in customInstallDir gracefully skips to next valid fallback
+      const fsAdapter = createMemoryFs({
+        "G:\\MyLeague\\lockfile": "",
+        "C:\\Riot Games\\League of Legends\\lockfile":
+          "LeagueClient:4040:51234:ValidAfterEmpty:https",
+      });
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        customInstallDir: "G:\\MyLeague",
+        commandRunner: failingRunner,
+        fsAdapter,
+      });
+
+      expect(creds).toMatchObject({
+        pid: 4040,
+        port: 51234,
+        password: "ValidAfterEmpty",
+      });
+    });
+  });
+
+  describe("LcuDiscoveryWatcher with real temp directory", () => {
+    it("emits 'found' when lockfile appears, emits again on port/token change, and emits 'lost' when removed", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "riftlink-watcher-"));
+      tempDirs.push(tmpDir);
+      const lockfilePath = path.join(tmpDir, "lockfile");
+
+      const noopRunner: CommandRunner = async () => ({
+        stdout: "",
+        stderr: "",
+        exitCode: 1,
+      });
+
+      const watcher = new LcuDiscoveryWatcher({
+        platform: "linux",
+        customLockfilePath: lockfilePath,
+        pollIntervalMs: 30,
+        commandRunner: noopRunner,
+      });
+
+      const foundEvents: Array<{ port: number; password: string }> = [];
+      let lostCount = 0;
+
+      watcher.on("found", (creds) => {
+        foundEvents.push({ port: creds.port, password: creds.password });
+      });
+      watcher.on("lost", () => {
+        lostCount += 1;
+      });
+
+      watcher.start();
+      try {
+        // Initially nothing exists
+        await new Promise((r) => setTimeout(r, 70));
+        expect(foundEvents).toHaveLength(0);
+        expect(watcher.getCurrent()).toBeNull();
+
+        // Simulate transient 0-byte file first -> must NOT emit found
+        fs.writeFileSync(lockfilePath, "", "utf8");
+        await new Promise((r) => setTimeout(r, 70));
+        expect(foundEvents).toHaveLength(0);
+
+        // Write valid lockfile -> emits "found"
+        fs.writeFileSync(lockfilePath, "LeagueClient:5000:54001:FirstTok:https", "utf8");
+        await vi.waitFor(() => {
+          expect(foundEvents).toHaveLength(1);
+        });
+        expect(foundEvents[0]).toEqual({ port: 54001, password: "FirstTok" });
+        expect(watcher.getCurrent()?.port).toBe(54001);
+
+        // Rotate lockfile port/token -> emits "found" again
+        fs.writeFileSync(lockfilePath, "LeagueClient:5001:54002:SecondTok:https", "utf8");
+        await vi.waitFor(() => {
+          expect(foundEvents).toHaveLength(2);
+        });
+        expect(foundEvents[1]).toEqual({ port: 54002, password: "SecondTok" });
+
+        // Remove lockfile -> emits "lost"
+        fs.unlinkSync(lockfilePath);
+        await vi.waitFor(() => {
+          expect(lostCount).toBe(1);
+        });
+        expect(watcher.getCurrent()).toBeNull();
+      } finally {
+        watcher.stop();
+      }
+    });
+  });
+});

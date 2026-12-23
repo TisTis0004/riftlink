@@ -1,0 +1,179 @@
+name: Build & Release RiftLink (Windows + Android APK)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Typecheck & Automated Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r typecheck
+      - run: pnpm -r test
+
+  build-android:
+    name: Build Signed Android APK
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pnpm install --frozen-lockfile
+      - name: Build Mobile Web Bundle & Sync Capacitor Android
+        run: |
+          pnpm --filter @riftlink/mobile build:web
+          pnpm --filter @riftlink/mobile exec cap sync android
+      - name: Compile Release APK
+        working-directory: apps/mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+      - name: Align & Sign Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          UNSIGNED_APK="apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          mkdir -p dist-android
+
+          if [[ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]]; then
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > dist-android/release.keystore
+            KS_PASS="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}"
+            KEY_ALIAS="${{ secrets.ANDROID_KEY_ALIAS }}"
+            KEY_PASS="${{ secrets.ANDROID_KEY_PASSWORD }}"
+          else
+            KS_PASS="riftlink-release-pass"
+            KEY_ALIAS="riftlink"
+            KEY_PASS="riftlink-release-pass"
+            keytool -genkeypair -v \
+              -keystore dist-android/release.keystore \
+              -storetype PKCS12 \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=RiftLink, OU=Mobile, O=RiftLink, L=Rift, S=CA, C=US"
+          fi
+
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" dist-android/aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks dist-android/release.keystore \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out dist-android/RiftLink-Android.apk \
+            dist-android/aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose dist-android/RiftLink-Android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riftlink-android-apk
+          path: dist-android/RiftLink-Android.apk
+
+  build-windows:
+    name: Build Windows Standalone .exe & Setup Installer
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @riftlink/desktop-bridge test
+      - name: Compile riftlink-bridge-windows-x64.exe
+        shell: pwsh
+        run: |
+          node apps/desktop-bridge/scripts/build-binary.mjs --target=windows
+      - name: Smoke Test Windows Executable (Mock LCU Self-Test)
+        shell: pwsh
+        run: |
+          ./apps/desktop-bridge/dist/bin/riftlink-bridge-windows-x64.exe --mock-lcu --self-test --headless
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          iscc apps/desktop-bridge/installer/riftlink-setup.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riftlink-windows-bridge
+          path: |
+            apps/desktop-bridge/dist/bin/riftlink-bridge-windows-x64.exe
+            apps/desktop-bridge/dist/installer/RiftLink-Setup-Windows-x64.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-android, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: riftlink-android-apk
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: riftlink-windows-bridge
+          path: release-assets
+      - name: Flatten release artifacts
+        run: |
+          mkdir -p upload-assets
+          find release-assets -type f \( -name "*.exe" -o -name "*.apk" \) -exec cp {} upload-assets/ \;
+          ls -lh upload-assets/
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+          name: RiftLink ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+          generate_release_notes: true
+          body: |
+            ## RiftLink — League of Legends Remote Controller
+
+            ### 1. Install on Your Phone
+            - **iPhone (iOS) & Android (Instant Home Screen App — Recommended):**
+              Open **[https://tistis0004.github.io/riftlink](https://tistis0004.github.io/riftlink)** on your phone:
+              - **iPhone (Safari):** Tap **Share (↑)** → **Add to Home Screen**
+              - **Android (Chrome):** Tap the **"Install RiftLink to Home Screen"** banner (or download **`RiftLink-Android.apk`** below for a standalone native Android app!)
+
+            ### 2. Install on Your Windows PC
+            - Download **`RiftLink-Setup-Windows-x64.exe`** (installer with Desktop & Start Menu shortcuts) or **`riftlink-bridge-windows-x64.exe`** (portable single-file app).
+            - Launch RiftLink with League of Legends open — it automatically opens a free encrypted Cloudflare Tunnel (`wss://*.trycloudflare.com`) and displays a QR code in your browser.
+            - Scan the QR code from your phone to pair over Wi-Fi **or** 5G cellular!
+          files: |
+            upload-assets/RiftLink-Setup-Windows-x64.exe
+            upload-assets/riftlink-bridge-windows-x64.exe
+            upload-assets/RiftLink-Android.apk

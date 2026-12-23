@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$ROOT/.tools/node/bin:$ROOT/.tools/bun:/usr/local/bin:/usr/bin"
+export BUN_INSTALL_CACHE_DIR="$ROOT/.tools/bun-cache"
+export XDG_CACHE_HOME="$ROOT/.tools/cache"
+export XDG_CONFIG_HOME="$ROOT/.tools/config"
+exec "$ROOT/.tools/bun/bun" "$@"

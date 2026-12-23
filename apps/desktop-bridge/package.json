@@ -1,0 +1,28 @@
+{
+  "name": "@riftlink/desktop-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node scripts/build-binary.mjs --cjs-only",
+    "build:binary": "node scripts/build-binary.mjs",
+    "dev:mock": "node --experimental-strip-types src/index.ts --mock-lcu"
+  },
+  "dependencies": {
+    "@riftlink/shared": "workspace:*",
+    "@riftlink/relay": "workspace:*",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@types/qrcode": "^1.5.5",
+    "@types/ws": "^8.18.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}
