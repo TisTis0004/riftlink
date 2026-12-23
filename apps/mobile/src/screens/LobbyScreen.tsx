@@ -12,11 +12,14 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Compass,
   Crown,
+  Flame,
   LogOut,
   Play,
   Search,
   Shield,
+  Snowflake,
   Sparkles,
   Swords,
   Trophy,
@@ -41,19 +44,22 @@ import { CdnImage } from "../components/CdnImage";
 import { BottomSheet } from "../components/BottomSheet";
 
 const ACCENT_SOFT = {
+  cardGlass: "rgba(9, 20, 40, 0.84)",
+  elevatedGlass: "rgba(15, 31, 56, 0.82)",
+  dockGlass: "rgba(9, 20, 40, 0.94)",
   gold: "rgba(200, 170, 110, 0.16)",
   cyan: "rgba(10, 200, 185, 0.16)",
   crimson: "rgba(232, 64, 87, 0.16)",
   green: "rgba(34, 197, 94, 0.16)",
   amber: "rgba(245, 158, 11, 0.16)",
-  inputBg: "#05101F",
+  inputBg: "rgba(5, 16, 31, 0.9)",
 } as const;
 
 const COLORS = {
   bgDeep: HEXTECH.bg,
-  bgSurface: HEXTECH.surface,
-  bgElevated: HEXTECH.surfaceElevated,
-  bgCard: HEXTECH.surface,
+  bgSurface: ACCENT_SOFT.cardGlass,
+  bgElevated: ACCENT_SOFT.elevatedGlass,
+  bgCard: ACCENT_SOFT.cardGlass,
   bgInput: ACCENT_SOFT.inputBg,
   border: HEXTECH.border,
   borderGold: HEXTECH.borderGold,
@@ -75,14 +81,61 @@ const COLORS = {
   textMuted: HEXTECH.textMuted,
 } as const;
 
-type QueueFilterTab = "All" | "Ranked" | "Summoner's Rift" | "ARAM & Modes" | "Co-op";
+type PlayModeKey = "sr" | "aram" | "other";
 
-const QUEUE_FILTER_TABS: readonly QueueFilterTab[] = [
-  "All",
-  "Ranked",
-  "Summoner's Rift",
-  "ARAM & Modes",
-  "Co-op",
+interface DisplayQueueItem {
+  id: number;
+  title: string;
+  subtitle: string;
+  teamSizeLabel: string;
+  isRanked: boolean;
+  disabledOffline: boolean;
+}
+
+const OFFLINE_SR_QUEUES: readonly DisplayQueueItem[] = [
+  {
+    id: 490,
+    title: "Quickplay",
+    subtitle: "Pick your champ & jump straight into Summoner's Rift",
+    teamSizeLabel: "5v5",
+    isRanked: false,
+    disabledOffline: true,
+  },
+  {
+    id: 400,
+    title: "Draft Pick",
+    subtitle: "5v5 Normal Draft with bans and role selection",
+    teamSizeLabel: "5v5",
+    isRanked: false,
+    disabledOffline: true,
+  },
+  {
+    id: 420,
+    title: "Ranked Solo/Duo",
+    subtitle: "Climb the competitive ladder solo or with a duo",
+    teamSizeLabel: "5v5",
+    isRanked: true,
+    disabledOffline: true,
+  },
+  {
+    id: 440,
+    title: "Ranked Flex 5v5",
+    subtitle: "Competitive ranked queue for 1, 2, 3, or 5 players",
+    teamSizeLabel: "5v5",
+    isRanked: true,
+    disabledOffline: true,
+  },
+];
+
+const OFFLINE_ARAM_QUEUES: readonly DisplayQueueItem[] = [
+  {
+    id: 450,
+    title: "ARAM",
+    subtitle: "All Random All Mid on Howling Abyss",
+    teamSizeLabel: "5v5",
+    isRanked: false,
+    disabledOffline: true,
+  },
 ];
 
 const SELECTABLE_POSITIONS: ReadonlyArray<{
@@ -97,8 +150,73 @@ const SELECTABLE_POSITIONS: ReadonlyArray<{
   { key: "FILL", label: "Fill" },
 ];
 
+function isCoopQueue(queue: GameQueue): boolean {
+  return (
+    queue.category === "VersusAi" ||
+    /co-?op|versus ai|\bai\b|intro bots|beginner bots|intermediate bots/i.test(
+      `${queue.name} ${queue.shortName}`
+    )
+  );
+}
+
+function isAramQueue(queue: GameQueue): boolean {
+  return (
+    !isCoopQueue(queue) &&
+    (queue.id === 450 ||
+      queue.mapId === 12 ||
+      queue.gameMode.toUpperCase() === "ARAM")
+  );
+}
+
+function isSummonersRiftPvpQueue(queue: GameQueue): boolean {
+  if (isCoopQueue(queue) || isAramQueue(queue)) return false;
+  const mode = queue.gameMode.toUpperCase();
+  return (
+    queue.id === 490 ||
+    queue.id === 430 ||
+    queue.id === 400 ||
+    queue.id === 420 ||
+    queue.id === 440 ||
+    (queue.mapId === 11 && (mode === "CLASSIC" || mode === "SWIFTPLAY"))
+  );
+}
+
+function toDisplayQueue(
+  queue: GameQueue,
+  overrideTitle?: string,
+  overrideSubtitle?: string
+): DisplayQueueItem {
+  const title = overrideTitle || queue.name || queue.shortName || `Queue #${queue.id}`;
+  const rawDesc =
+    overrideSubtitle ||
+    (queue.description && queue.description.trim() !== title.trim()
+      ? queue.description.trim()
+      : formatGameModeLabel(queue.gameMode));
+  const teamSizeLabel =
+    queue.numPlayersPerTeam > 0
+      ? `${queue.numPlayersPerTeam}v${queue.numPlayersPerTeam}`
+      : "5v5";
+  const isRanked =
+    Boolean(queue.isRanked) ||
+    queue.id === 420 ||
+    queue.id === 440 ||
+    /ranked/i.test(title);
+
+  return {
+    id: queue.id,
+    title,
+    subtitle: rawDesc,
+    teamSizeLabel,
+    isRanked,
+    disabledOffline: false,
+  };
+}
+
 function formatTimer(totalSeconds: number): string {
-  const clamped = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
+  const clamped = Math.max(
+    0,
+    Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0)
+  );
   const mins = Math.floor(clamped / 60);
   const secs = clamped % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
@@ -113,7 +231,9 @@ function formatMemberName(member: LobbyMember): string {
 
 function formatInviterName(inv: ReceivedInvitation): string {
   if (inv.fromGameName && inv.fromGameName.trim().length > 0) {
-    return inv.fromTagLine ? `${inv.fromGameName} #${inv.fromTagLine}` : inv.fromGameName;
+    return inv.fromTagLine
+      ? `${inv.fromGameName} #${inv.fromTagLine}`
+      : inv.fromGameName;
   }
   return inv.fromSummonerName || `Summoner #${inv.fromSummonerId}`;
 }
@@ -125,52 +245,13 @@ function formatFriendRiotId(friend: Friend): string {
   return friend.name || `Summoner #${friend.summonerId}`;
 }
 
-function matchesQueueCategory(queue: GameQueue, tab: QueueFilterTab): boolean {
-  if (tab === "All") return true;
-
-  const isCoop =
-    queue.category === "VersusAi" ||
-    /co-?op|versus ai|\bai\b|intro bots|beginner bots|intermediate bots/i.test(
-      `${queue.name} ${queue.shortName}`
-    );
-
-  if (tab === "Co-op") {
-    return isCoop;
-  }
-
-  if (tab === "Ranked") {
-    return (
-      queue.isRanked ||
-      /ranked/i.test(queue.name) ||
-      /ranked/i.test(queue.shortName)
-    );
-  }
-
-  if (tab === "Summoner's Rift") {
-    return (
-      !isCoop &&
-      (queue.mapId === 11 ||
-        queue.gameMode.toUpperCase() === "CLASSIC" ||
-        queue.gameMode.toUpperCase() === "SWIFTPLAY")
-    );
-  }
-
-  // "ARAM & Modes"
-  return (
-    !isCoop &&
-    (queue.mapId === 12 ||
-      queue.gameMode.toUpperCase() === "ARAM" ||
-      (queue.mapId !== 11 && queue.gameMode.toUpperCase() !== "CLASSIC"))
-  );
-}
-
 function formatGameModeLabel(mode: string): string {
-  const upper = mode.trim().toUpperCase();
+  const upper = (mode || "").trim().toUpperCase();
   switch (upper) {
     case "CLASSIC":
       return "Summoner's Rift";
     case "ARAM":
-      return "ARAM";
+      return "Howling Abyss";
     case "CHERRY":
       return "Arena";
     case "TFT":
@@ -182,7 +263,7 @@ function formatGameModeLabel(mode: string): string {
     case "SWIFTPLAY":
       return "Swiftplay";
     default:
-      return mode || "Custom";
+      return mode || "Special Mode";
   }
 }
 
@@ -205,6 +286,7 @@ export function LobbyScreen(): React.JSX.Element {
   const summoner = useRiftStore((s) => s.summoner);
   const queues = useRiftStore((s) => s.queues);
   const lobby = useRiftStore((s) => s.lobby);
+  const lcuConnected = useRiftStore((s) => s.lcuConnected);
   const searchState = useRiftStore((s) => s.searchState);
   const receivedInvitations = useRiftStore((s) => s.receivedInvitations);
   const friends = useRiftStore((s) => s.friends);
@@ -223,7 +305,7 @@ export function LobbyScreen(): React.JSX.Element {
 
   const service = useAssetsStore((s) => s.service);
 
-  const [selectedCategory, setSelectedCategory] = useState<QueueFilterTab>("All");
+  const [selectedMode, setSelectedMode] = useState<PlayModeKey>("sr");
   const [inviteSheetOpen, setInviteSheetOpen] = useState(false);
   const [inviteSearch, setInviteSearch] = useState("");
   const [creatingQueueId, setCreatingQueueId] = useState<number | null>(null);
@@ -243,7 +325,8 @@ export function LobbyScreen(): React.JSX.Element {
     }
 
     const initial =
-      typeof searchState?.timeInQueue === "number" && Number.isFinite(searchState.timeInQueue)
+      typeof searchState?.timeInQueue === "number" &&
+      Number.isFinite(searchState.timeInQueue)
         ? Math.max(0, Math.floor(searchState.timeInQueue))
         : 0;
     setElapsedSeconds(initial);
@@ -276,10 +359,115 @@ export function LobbyScreen(): React.JSX.Element {
     return flagged.length > 0 ? flagged : queues;
   }, [queues]);
 
-  const filteredQueues = useMemo(
-    () => availableQueues.filter((q) => matchesQueueCategory(q, selectedCategory)),
-    [availableQueues, selectedCategory]
-  );
+  // Step 2 queues organized cleanly in official League client hierarchy
+  const modeQueues = useMemo<DisplayQueueItem[]>(() => {
+    if (selectedMode === "sr") {
+      if (availableQueues.length === 0) {
+        return [...OFFLINE_SR_QUEUES];
+      }
+
+      const srPool = availableQueues.filter(isSummonersRiftPvpQueue);
+      if (srPool.length === 0) {
+        return [...OFFLINE_SR_QUEUES];
+      }
+
+      const byId = new Map<number, GameQueue>();
+      for (const q of srPool) byId.set(q.id, q);
+
+      const ordered: DisplayQueueItem[] = [];
+      const usedIds = new Set<number>();
+
+      // 1. Quickplay (490) or Blind Pick (430)
+      const quickOrBlind = byId.get(490) ?? byId.get(430);
+      if (quickOrBlind) {
+        usedIds.add(quickOrBlind.id);
+        ordered.push(
+          toDisplayQueue(
+            quickOrBlind,
+            quickOrBlind.id === 490 ? "Quickplay" : "Blind Pick",
+            quickOrBlind.id === 490
+              ? "Fast 5v5 Summoner's Rift — pick champs before queueing"
+              : "Classic 5v5 Blind Pick on Summoner's Rift"
+          )
+        );
+      }
+
+      // 2. Draft Pick (400)
+      const draft = byId.get(400);
+      if (draft) {
+        usedIds.add(draft.id);
+        ordered.push(
+          toDisplayQueue(
+            draft,
+            "Draft Pick",
+            "5v5 Normal Draft with bans and role selection"
+          )
+        );
+      }
+
+      // 3. Ranked Solo/Duo (420)
+      const soloDuo = byId.get(420);
+      if (soloDuo) {
+        usedIds.add(soloDuo.id);
+        ordered.push(
+          toDisplayQueue(
+            soloDuo,
+            "Ranked Solo/Duo",
+            "Competitive ranked ladder for solo or duo players"
+          )
+        );
+      }
+
+      // 4. Ranked Flex 5v5 (440)
+      const flex = byId.get(440);
+      if (flex) {
+        usedIds.add(flex.id);
+        ordered.push(
+          toDisplayQueue(
+            flex,
+            "Ranked Flex 5v5",
+            "Competitive 5v5 ranked queue for squads"
+          )
+        );
+      }
+
+      // Append any additional Summoner's Rift PvP queues dynamically returned by LCU
+      for (const q of srPool) {
+        if (!usedIds.has(q.id)) {
+          ordered.push(toDisplayQueue(q));
+        }
+      }
+
+      return ordered;
+    }
+
+    if (selectedMode === "aram") {
+      const aramPool = availableQueues.filter(isAramQueue);
+      if (aramPool.length === 0) {
+        return availableQueues.length === 0 ? [...OFFLINE_ARAM_QUEUES] : [];
+      }
+      return aramPool.map((q) =>
+        toDisplayQueue(
+          q,
+          q.id === 450 ? "ARAM" : undefined,
+          q.id === 450 ? "5v5 All Random All Mid on Howling Abyss" : undefined
+        )
+      );
+    }
+
+    // "other": Rotating/Featured modes (Arena, URF, etc.) + Co-op vs. AI
+    const otherPool = availableQueues.filter(
+      (q) => !isSummonersRiftPvpQueue(q) && !isAramQueue(q)
+    );
+    return otherPool
+      .sort((a, b) => {
+        const aCoop = isCoopQueue(a) ? 1 : 0;
+        const bCoop = isCoopQueue(b) ? 1 : 0;
+        if (aCoop !== bCoop) return aCoop - bCoop;
+        return (a.name || a.shortName).localeCompare(b.name || b.shortName);
+      })
+      .map((q) => toDisplayQueue(q));
+  }, [availableQueues, selectedMode]);
 
   const activeQueue = useMemo(() => {
     if (!lobby) return null;
@@ -347,7 +535,9 @@ export function LobbyScreen(): React.JSX.Element {
 
       if (pos === currentSecond) {
         const swappedSecond: PositionPreference =
-          currentFirst !== "UNSELECTED" && currentFirst !== pos && currentFirst !== "FILL"
+          currentFirst !== "UNSELECTED" &&
+          currentFirst !== pos &&
+          currentFirst !== "FILL"
             ? currentFirst
             : "FILL";
         void setPositions(pos, swappedSecond);
@@ -367,7 +557,9 @@ export function LobbyScreen(): React.JSX.Element {
 
       if (pos === currentFirst && pos !== "FILL") {
         const swappedFirst: PositionPreference =
-          currentSecond !== "UNSELECTED" && currentSecond !== pos ? currentSecond : "FILL";
+          currentSecond !== "UNSELECTED" && currentSecond !== pos
+            ? currentSecond
+            : "FILL";
         void setPositions(swappedFirst, pos);
         return;
       }
@@ -475,7 +667,7 @@ export function LobbyScreen(): React.JSX.Element {
           </View>
         ) : null}
 
-        {/* NO LOBBY: Dynamic Queue Picker */}
+        {/* NO LOBBY: Official League-Client 2-Step Play Flow */}
         {lobby === null ? (
           <View style={styles.sectionBlock} testID="queue-picker-section">
             <View style={styles.heroHeader}>
@@ -484,140 +676,196 @@ export function LobbyScreen(): React.JSX.Element {
                 <Text style={styles.heroTitle}>PLAY</Text>
               </View>
               <Text style={styles.heroSubtitle}>
-                Choose a live League queue to create a lobby on your PC
+                Choose a mode to create a lobby
               </Text>
             </View>
 
-            {/* Category Filter Tabs */}
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.filterTabsRow}
-              style={styles.filterTabsScroll}
-            >
-              {QUEUE_FILTER_TABS.map((tab) => {
-                const active = selectedCategory === tab;
-                return (
-                  <Pressable
-                    key={tab}
-                    onPress={() => setSelectedCategory(tab)}
-                    style={({ pressed }: { pressed: boolean }) => [
-                      styles.filterTab,
-                      active && styles.filterTabActive,
-                      pressed && styles.pressed,
-                    ]}
-                    testID={`queue-filter-${tab}`}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected: active }}
-                  >
-                    <Text
-                      style={[
-                        styles.filterTabText,
-                        active && styles.filterTabTextActive,
-                      ]}
-                    >
-                      {tab}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
+            {/* Step 1 — Map / Mode Selector Strip */}
+            <View style={styles.modeStrip}>
+              <Pressable
+                onPress={() => setSelectedMode("sr")}
+                style={({ pressed }: { pressed: boolean }) => [
+                  styles.modeCard,
+                  selectedMode === "sr" && styles.modeCardActive,
+                  pressed && styles.pressed,
+                ]}
+                testID="mode-card-sr"
+                accessibilityRole="tab"
+                accessibilityState={{ selected: selectedMode === "sr" }}
+              >
+                <View
+                  style={[
+                    styles.modeIconWrap,
+                    selectedMode === "sr" && styles.modeIconWrapActive,
+                  ]}
+                >
+                  <Compass
+                    size={20}
+                    color={
+                      selectedMode === "sr" ? COLORS.goldBright : COLORS.textSecondary
+                    }
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.modeCardTitle,
+                    selectedMode === "sr" && styles.modeCardTitleActive,
+                  ]}
+                  numberOfLines={2}
+                >
+                  Summoner&apos;s Rift
+                </Text>
+                <Text style={styles.modeCardSub} numberOfLines={1}>
+                  5v5 Classic
+                </Text>
+              </Pressable>
 
-            {/* Queue Cards */}
-            {filteredQueues.length === 0 ? (
+              <Pressable
+                onPress={() => setSelectedMode("aram")}
+                style={({ pressed }: { pressed: boolean }) => [
+                  styles.modeCard,
+                  selectedMode === "aram" && styles.modeCardActive,
+                  pressed && styles.pressed,
+                ]}
+                testID="mode-card-aram"
+                accessibilityRole="tab"
+                accessibilityState={{ selected: selectedMode === "aram" }}
+              >
+                <View
+                  style={[
+                    styles.modeIconWrap,
+                    selectedMode === "aram" && styles.modeIconWrapActive,
+                  ]}
+                >
+                  <Snowflake
+                    size={20}
+                    color={
+                      selectedMode === "aram" ? COLORS.cyan : COLORS.textSecondary
+                    }
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.modeCardTitle,
+                    selectedMode === "aram" && styles.modeCardTitleActive,
+                  ]}
+                  numberOfLines={2}
+                >
+                  ARAM
+                </Text>
+                <Text style={styles.modeCardSub} numberOfLines={1}>
+                  Howling Abyss
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setSelectedMode("other")}
+                style={({ pressed }: { pressed: boolean }) => [
+                  styles.modeCard,
+                  selectedMode === "other" && styles.modeCardActive,
+                  pressed && styles.pressed,
+                ]}
+                testID="mode-card-other"
+                accessibilityRole="tab"
+                accessibilityState={{ selected: selectedMode === "other" }}
+              >
+                <View
+                  style={[
+                    styles.modeIconWrap,
+                    selectedMode === "other" && styles.modeIconWrapActive,
+                  ]}
+                >
+                  <Flame
+                    size={20}
+                    color={
+                      selectedMode === "other" ? COLORS.gold : COLORS.textSecondary
+                    }
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.modeCardTitle,
+                    selectedMode === "other" && styles.modeCardTitleActive,
+                  ]}
+                  numberOfLines={2}
+                >
+                  Other Modes
+                </Text>
+                <Text style={styles.modeCardSub} numberOfLines={1}>
+                  Rotating &amp; Co-op
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* Step 2 — Queue List for Selected Mode */}
+            {!lcuConnected && availableQueues.length === 0 ? (
+              <View style={styles.offlineNoticePill}>
+                <Clock size={14} color={COLORS.gold} />
+                <Text style={styles.offlineNoticeText}>
+                  Open League on your PC to start a lobby
+                </Text>
+              </View>
+            ) : null}
+
+            {modeQueues.length === 0 ? (
               <View style={styles.emptyCard} testID="queues-empty-state">
-                <Swords size={28} color={COLORS.textMuted} />
-                <Text style={styles.emptyTitle}>
-                  {queues.length === 0
-                    ? "Waiting for Queues"
-                    : `No queues in ${selectedCategory}`}
-                </Text>
+                <Swords size={26} color={COLORS.textMuted} />
+                <Text style={styles.emptyTitle}>No Modes Available</Text>
                 <Text style={styles.emptyDesc}>
-                  {queues.length === 0
-                    ? "Available game modes will appear automatically once the League Client finishes syncing."
-                    : "Try switching to another filter tab to browse all available queues."}
+                  Rotating and Co-op queues will appear here when League is running.
                 </Text>
-                {selectedCategory !== "All" && queues.length > 0 ? (
-                  <Pressable
-                    onPress={() => setSelectedCategory("All")}
-                    style={({ pressed }: { pressed: boolean }) => [
-                      styles.secondaryActionBtn,
-                      pressed && styles.pressed,
-                    ]}
-                  >
-                    <Text style={styles.secondaryActionBtnText}>Show All Queues</Text>
-                  </Pressable>
-                ) : null}
               </View>
             ) : (
               <View style={styles.queueList}>
-                {filteredQueues.map((q) => {
+                {modeQueues.map((q) => {
                   const isCreating = creatingQueueId === q.id;
-                  const teamLabel =
-                    q.numPlayersPerTeam > 0
-                      ? `${q.numPlayersPerTeam}v${q.numPlayersPerTeam}`
-                      : null;
+                  const isDisabled =
+                    q.disabledOffline ||
+                    (creatingQueueId !== null && !isCreating);
 
                   return (
                     <View
                       key={q.id}
                       style={[
-                        styles.queueCard,
-                        q.isRanked && styles.queueCardRanked,
+                        styles.queueRowCard,
+                        q.isRanked && styles.queueRowCardRanked,
+                        q.disabledOffline && styles.queueRowCardOffline,
                       ]}
                       testID={`queue-card-${q.id}`}
                     >
-                      <View style={styles.queueCardTop}>
-                        <View style={styles.queueCardTitleCol}>
-                          <Text style={styles.queueCardName} numberOfLines={2}>
-                            {q.name || q.shortName}
+                      <View style={styles.queueRowInfo}>
+                        <View style={styles.queueTitleLine}>
+                          <Text style={styles.queueCardName} numberOfLines={1}>
+                            {q.title}
                           </Text>
-                          <View style={styles.queueMetaRow}>
-                            <View style={styles.metaChip}>
-                              <Text style={styles.metaChipText}>
-                                {formatGameModeLabel(q.gameMode)}
-                              </Text>
+                          {q.isRanked ? (
+                            <View style={styles.rankedBadge}>
+                              <Trophy size={11} color={COLORS.gold} />
+                              <Text style={styles.rankedBadgeText}>RANKED</Text>
                             </View>
-                            {teamLabel ? (
-                              <View style={styles.metaChip}>
-                                <Users size={12} color={COLORS.cyan} />
-                                <Text style={styles.metaChipText}>{teamLabel}</Text>
-                              </View>
-                            ) : null}
-                            {q.isRanked ? (
-                              <View style={styles.rankedBadge}>
-                                <Trophy size={12} color={COLORS.gold} />
-                                <Text style={styles.rankedBadgeText}>RANKED</Text>
-                              </View>
-                            ) : null}
-                          </View>
+                          ) : null}
                         </View>
-                      </View>
-
-                      {q.description &&
-                      q.description.trim().length > 0 &&
-                      q.description.trim() !== q.name.trim() ? (
                         <Text style={styles.queueCardDesc} numberOfLines={2}>
-                          {q.description}
+                          {q.teamSizeLabel} • {q.subtitle}
                         </Text>
-                      ) : null}
+                      </View>
 
                       <Pressable
                         onPress={() => void handleCreateLobby(q.id)}
-                        disabled={creatingQueueId !== null}
+                        disabled={isDisabled}
                         style={({ pressed }: { pressed: boolean }) => [
-                          styles.createLobbyBtn,
-                          q.isRanked && styles.createLobbyBtnGold,
-                          creatingQueueId !== null && !isCreating && styles.btnDisabled,
-                          pressed && styles.pressed,
+                          styles.playRowBtn,
+                          q.isRanked && styles.playRowBtnGold,
+                          isDisabled && styles.btnDisabled,
+                          pressed && !isDisabled && styles.pressed,
                         ]}
                         testID={`create-lobby-${q.id}`}
                         accessibilityRole="button"
-                        accessibilityLabel={`Create lobby for ${q.name || q.shortName}`}
+                        accessibilityLabel={`Play ${q.title}`}
                       >
-                        <Play size={16} color={COLORS.bgDeep} />
-                        <Text style={styles.createLobbyBtnText}>
-                          {isCreating ? "CREATING..." : "CREATE LOBBY"}
+                        <Play size={14} color={COLORS.bgDeep} />
+                        <Text style={styles.playRowBtnText}>
+                          {isCreating ? "..." : "Play"}
                         </Text>
                       </Pressable>
                     </View>
@@ -645,7 +893,10 @@ export function LobbyScreen(): React.JSX.Element {
                     ) : null}
                   </View>
                   <Text style={styles.lobbyQueueTitle} numberOfLines={2}>
-                    {resolveQueueName(lobby.gameConfig.queueId, lobby.gameConfig.gameMode)}
+                    {resolveQueueName(
+                      lobby.gameConfig.queueId,
+                      lobby.gameConfig.gameMode
+                    )}
                   </Text>
                   <View style={styles.partySizeRow}>
                     <Users size={14} color={COLORS.cyan} />
@@ -691,7 +942,8 @@ export function LobbyScreen(): React.JSX.Element {
                 <Text style={styles.roleGroupLabel}>PRIMARY ROLE</Text>
                 <View style={styles.rolePillGrid}>
                   {SELECTABLE_POSITIONS.map(({ key, label }) => {
-                    const isSelected = lobby.localMember.firstPositionPreference === key;
+                    const isSelected =
+                      lobby.localMember.firstPositionPreference === key;
                     return (
                       <Pressable
                         key={`primary-${key}`}
@@ -734,9 +986,11 @@ export function LobbyScreen(): React.JSX.Element {
                 </View>
                 <View style={styles.rolePillGrid}>
                   {SELECTABLE_POSITIONS.map(({ key, label }) => {
-                    const isSelected = lobby.localMember.secondPositionPreference === key;
+                    const isSelected =
+                      lobby.localMember.secondPositionPreference === key;
                     const isSameAsPrimary =
-                      lobby.localMember.firstPositionPreference === key && key !== "FILL";
+                      lobby.localMember.firstPositionPreference === key &&
+                      key !== "FILL";
                     return (
                       <Pressable
                         key={`secondary-${key}`}
@@ -778,7 +1032,7 @@ export function LobbyScreen(): React.JSX.Element {
                 <View style={styles.panelHeaderRow}>
                   <Users size={16} color={COLORS.cyan} />
                   <Text style={styles.panelTitle}>
-                    PARTY ROSTER ({lobby.members.length}/{lobby.gameConfig.maxLobbySize})
+                    PARTY ({lobby.members.length}/{lobby.gameConfig.maxLobbySize})
                   </Text>
                 </View>
 
@@ -793,7 +1047,7 @@ export function LobbyScreen(): React.JSX.Element {
                   accessibilityLabel="Invite friends to lobby"
                 >
                   <UserPlus size={15} color={COLORS.bgDeep} />
-                  <Text style={styles.inviteFriendsBtnText}>+ Invite Friends</Text>
+                  <Text style={styles.inviteFriendsBtnText}>Invite</Text>
                 </Pressable>
               </View>
 
@@ -940,7 +1194,10 @@ export function LobbyScreen(): React.JSX.Element {
 
               {/* Outgoing Lobby Invitations Preview */}
               {lobby.invitations.length > 0 ? (
-                <View style={styles.outgoingInvitesBox} testID="lobby-outgoing-invitations">
+                <View
+                  style={styles.outgoingInvitesBox}
+                  testID="lobby-outgoing-invitations"
+                >
                   <Text style={styles.outgoingInvitesLabel}>SENT INVITATIONS</Text>
                   <View style={styles.outgoingInviteChips}>
                     {lobby.invitations.map((inv) => {
@@ -949,9 +1206,12 @@ export function LobbyScreen(): React.JSX.Element {
                       );
                       const label =
                         inv.toSummonerName ||
-                        (matchedFriend ? formatFriendRiotId(matchedFriend) : `Player #${inv.toSummonerId}`);
+                        (matchedFriend
+                          ? formatFriendRiotId(matchedFriend)
+                          : `Player #${inv.toSummonerId}`);
                       const isPending = inv.state === "Pending";
-                      const isDeclined = inv.state === "Declined" || inv.state === "Kicked";
+                      const isDeclined =
+                        inv.state === "Declined" || inv.state === "Kicked";
                       return (
                         <View
                           key={inv.invitationId || String(inv.toSummonerId)}
@@ -984,7 +1244,6 @@ export function LobbyScreen(): React.JSX.Element {
       {/* Matchmaking Queue Control Bar (Thumb-Zone Bottom Dock when in Lobby) */}
       {lobby !== null ? (
         <View style={styles.bottomDock} testID="matchmaking-dock">
-          {/* Quick Utility Row: Auto-Accept Toggle + Queue Status */}
           <View style={styles.dockTopRow}>
             <Pressable
               onPress={() => void setAutoAccept(!settings.autoAccept)}
@@ -1221,7 +1480,9 @@ export function LobbyScreen(): React.JSX.Element {
               const matched = friends.find((f) => f.summonerId === inv.toSummonerId);
               const name =
                 inv.toSummonerName ||
-                (matched ? formatFriendRiotId(matched) : `Summoner #${inv.toSummonerId}`);
+                (matched
+                  ? formatFriendRiotId(matched)
+                  : `Summoner #${inv.toSummonerId}`);
               return (
                 <View
                   key={`sheet-inv-${inv.invitationId || inv.toSummonerId}`}
@@ -1255,7 +1516,7 @@ export function LobbyScreen(): React.JSX.Element {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: COLORS.bgDeep,
+    backgroundColor: "transparent",
   },
   scroll: {
     flex: 1,
@@ -1265,12 +1526,15 @@ const styles = StyleSheet.create({
     paddingTop: 16,
     paddingBottom: 32,
     gap: 16,
+    maxWidth: 680,
+    width: "100%",
+    alignSelf: "center",
   },
   scrollContentWithDock: {
     paddingBottom: 24,
   },
   sectionBlock: {
-    gap: 12,
+    gap: 14,
   },
   sectionHeaderRow: {
     flexDirection: "row",
@@ -1364,7 +1628,6 @@ const styles = StyleSheet.create({
   },
   heroHeader: {
     gap: 4,
-    marginBottom: 2,
   },
   heroTitleRow: {
     flexDirection: "row",
@@ -1375,133 +1638,154 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     fontSize: 22,
     fontWeight: "900",
-    letterSpacing: 1.5,
+    letterSpacing: 1.8,
   },
   heroSubtitle: {
     color: COLORS.textSecondary,
     fontSize: 13,
   },
-  filterTabsScroll: {
-    flexGrow: 0,
-  },
-  filterTabsRow: {
+  modeStrip: {
     flexDirection: "row",
-    gap: 8,
-    paddingVertical: 2,
+    gap: 10,
   },
-  filterTab: {
-    minHeight: 44,
-    paddingHorizontal: 16,
-    borderRadius: 22,
+  modeCard: {
+    flex: 1,
     backgroundColor: COLORS.bgSurface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.lg,
+    paddingHorizontal: 10,
+    paddingVertical: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  modeCardActive: {
+    borderColor: COLORS.gold,
+    backgroundColor: "rgba(18, 36, 62, 0.92)",
+  },
+  modeIconWrap: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: COLORS.bgElevated,
     borderWidth: 1,
     borderColor: COLORS.border,
     alignItems: "center",
     justifyContent: "center",
   },
-  filterTabActive: {
-    backgroundColor: COLORS.goldSoft,
+  modeIconWrapActive: {
     borderColor: COLORS.gold,
+    backgroundColor: COLORS.goldSoft,
   },
-  filterTabText: {
+  modeCardTitle: {
     color: COLORS.textSecondary,
-    fontSize: 13,
-    fontWeight: "700",
+    fontSize: 12,
+    fontWeight: "800",
+    textAlign: "center",
   },
-  filterTabTextActive: {
+  modeCardTitleActive: {
     color: COLORS.goldBright,
   },
-  queueList: {
-    gap: 12,
+  modeCardSub: {
+    color: COLORS.textMuted,
+    fontSize: 10,
+    fontWeight: "600",
+    textAlign: "center",
   },
-  queueCard: {
+  offlineNoticePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    backgroundColor: COLORS.goldSoft,
+    borderWidth: 1,
+    borderColor: COLORS.borderGold,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  offlineNoticeText: {
+    color: COLORS.goldBright,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  queueList: {
+    gap: 10,
+  },
+  queueRowCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
     backgroundColor: COLORS.bgSurface,
     borderWidth: 1,
     borderColor: COLORS.border,
-    borderRadius: 14,
-    padding: 16,
-    gap: 12,
+    borderRadius: RADIUS.lg,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
   },
-  queueCardRanked: {
+  queueRowCardRanked: {
     borderColor: COLORS.borderGold,
   },
-  queueCardTop: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "flex-start",
-    gap: 10,
+  queueRowCardOffline: {
+    opacity: 0.72,
   },
-  queueCardTitleCol: {
+  queueRowInfo: {
     flex: 1,
-    gap: 8,
+    gap: 4,
+  },
+  queueTitleLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 7,
   },
   queueCardName: {
     color: COLORS.textPrimary,
-    fontSize: 17,
+    fontSize: 16,
     fontWeight: "800",
-  },
-  queueMetaRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 8,
-  },
-  metaChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-  },
-  metaChipText: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    fontWeight: "600",
   },
   rankedBadge: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
     backgroundColor: COLORS.goldSoft,
     borderWidth: 1,
     borderColor: COLORS.gold,
   },
   rankedBadgeText: {
     color: COLORS.gold,
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: "800",
     letterSpacing: 0.7,
   },
   queueCardDesc: {
     color: COLORS.textSecondary,
-    fontSize: 13,
-    lineHeight: 18,
+    fontSize: 12,
+    lineHeight: 17,
   },
-  createLobbyBtn: {
-    minHeight: 48,
-    borderRadius: 10,
+  playRowBtn: {
+    minHeight: 44,
+    minWidth: 86,
+    borderRadius: RADIUS.md,
     backgroundColor: COLORS.cyan,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 8,
-    paddingHorizontal: 16,
+    gap: 6,
+    paddingHorizontal: 14,
   },
-  createLobbyBtnGold: {
+  playRowBtnGold: {
     backgroundColor: COLORS.gold,
   },
-  createLobbyBtnText: {
+  playRowBtnText: {
     color: COLORS.bgDeep,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "900",
-    letterSpacing: 1,
+    letterSpacing: 0.6,
   },
   emptyCard: {
     backgroundColor: COLORS.bgSurface,
@@ -1522,22 +1806,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textAlign: "center",
     lineHeight: 19,
-  },
-  secondaryActionBtn: {
-    minHeight: 48,
-    paddingHorizontal: 18,
-    borderRadius: 10,
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.borderGold,
-    alignItems: "center",
-    justifyContent: "center",
-    marginTop: 4,
-  },
-  secondaryActionBtnText: {
-    color: COLORS.goldBright,
-    fontSize: 14,
-    fontWeight: "700",
   },
   lobbyHeaderCard: {
     backgroundColor: COLORS.bgSurface,
@@ -1585,8 +1853,8 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   leaveLobbyBtn: {
-    minHeight: 48,
-    minWidth: 92,
+    minHeight: 44,
+    minWidth: 88,
     paddingHorizontal: 14,
     borderRadius: 10,
     backgroundColor: COLORS.crimsonSoft,
@@ -1708,7 +1976,7 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
   },
   inviteFriendsBtn: {
-    minHeight: 48,
+    minHeight: 42,
     paddingHorizontal: 14,
     borderRadius: 10,
     backgroundColor: COLORS.gold,
@@ -1752,7 +2020,7 @@ const styles = StyleSheet.create({
     height: 13,
     borderRadius: 7,
     borderWidth: 2,
-    borderColor: COLORS.bgElevated,
+    borderColor: HEXTECH.surfaceElevated,
   },
   memberInfoCol: {
     flex: 1,
@@ -1901,12 +2169,12 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   bottomDock: {
-    backgroundColor: COLORS.bgSurface,
+    backgroundColor: ACCENT_SOFT.dockGlass,
     borderTopWidth: 1,
     borderTopColor: COLORS.borderGold,
     paddingHorizontal: 16,
     paddingTop: 12,
-    paddingBottom: 16,
+    paddingBottom: 14,
     gap: 10,
   },
   dockTopRow: {
@@ -1916,9 +2184,9 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   autoAcceptPill: {
-    minHeight: 44,
+    minHeight: 40,
     paddingHorizontal: 12,
-    borderRadius: 22,
+    borderRadius: 20,
     backgroundColor: COLORS.bgElevated,
     borderWidth: 1,
     borderColor: COLORS.border,
@@ -2084,7 +2352,7 @@ const styles = StyleSheet.create({
     height: 12,
     borderRadius: 6,
     borderWidth: 2,
-    borderColor: COLORS.bgElevated,
+    borderColor: HEXTECH.surfaceElevated,
   },
   sheetFriendInfo: {
     flex: 1,
@@ -2174,9 +2442,11 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   btnDisabled: {
-    opacity: 0.5,
+    opacity: 0.45,
   },
   pressed: {
     opacity: 0.78,
   },
 });
+
+export default LobbyScreen;

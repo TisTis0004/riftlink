@@ -275,11 +275,97 @@ export function buildPairingUrl(payload: PairingPayload): string {
   return `${base}?${params.toString()}#key=${secretKeyBase64Url}`;
 }
 
+const DEFAULT_BRIDGE_LAN_PORT = 47820;
+const TRYCLOUDFLARE_WS_RE = /^wss:\/\/([a-z0-9-]+)\.trycloudflare\.com\/ws\/?$/i;
+const DIRECT_WS_LAN_RE = /^ws:\/\/([^/:]+)(?::(\d+))?\/ws\/?$/i;
+
+/**
+ * Builds an ultra-compact v2 Universal Pairing URL optimized for low-density,
+ * fast-scanning QR codes (< 130 chars for tunnel + LAN) while keeping the
+ * 256-bit secret key strictly in the `#k=` hash fragment.
+ *
+ * Fully backwards-compatible with `parsePairingInput`.
+ */
+export function buildCompactPairingUrl(payload: PairingPayload): string {
+  const roomId = payload.roomId?.trim();
+  const pairingCode = payload.pairingCode?.trim().toUpperCase();
+  const secretKeyBase64Url = payload.secretKeyBase64Url?.trim();
+
+  if (!roomId) {
+    throw new Error("Cannot build pairing URL: roomId is required");
+  }
+  if (!pairingCode) {
+    throw new Error("Cannot build pairing URL: pairingCode is required");
+  }
+  decodeSecretKey(secretKeyBase64Url);
+
+  let base: string;
+  if (payload.pwaBaseUrl && payload.pwaBaseUrl.trim().length > 0) {
+    const cleanBase = payload.pwaBaseUrl.trim().replace(/\/+$/, "");
+    base = cleanBase.endsWith("/pair") ? cleanBase.slice(0, -"/pair".length) + "/" : `${cleanBase}/`;
+  } else if (payload.relayUrl && payload.relayUrl.trim().length > 0) {
+    try {
+      const relayParsed = new URL(payload.relayUrl.trim());
+      const httpProtocol = relayParsed.protocol === "ws:" ? "http:" : "https:";
+      base = `${httpProtocol}//${relayParsed.host}/`;
+    } catch {
+      base = "riftlink://pair";
+    }
+  } else {
+    base = "riftlink://pair";
+  }
+
+  const params = new URLSearchParams();
+  let tunnelSubdomain: string | null = null;
+  let compactLan: string | null = null;
+  const extraUrls: string[] = [];
+
+  for (const rawUrl of payload.lanUrls ?? []) {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) continue;
+
+    const cfMatch = TRYCLOUDFLARE_WS_RE.exec(trimmed);
+    if (cfMatch && !tunnelSubdomain) {
+      tunnelSubdomain = cfMatch[1].toLowerCase();
+      continue;
+    }
+
+    const lanMatch = DIRECT_WS_LAN_RE.exec(trimmed);
+    if (lanMatch && !compactLan) {
+      const host = lanMatch[1];
+      const port = lanMatch[2] ? Number.parseInt(lanMatch[2], 10) : DEFAULT_BRIDGE_LAN_PORT;
+      compactLan = port === DEFAULT_BRIDGE_LAN_PORT ? host : `${host}:${port}`;
+      continue;
+    }
+
+    if (!tunnelSubdomain && !compactLan) {
+      extraUrls.push(trimmed);
+    }
+  }
+
+  if (tunnelSubdomain) {
+    params.set("t", tunnelSubdomain);
+  }
+  if (compactLan) {
+    params.set("l", compactLan);
+  }
+  if (extraUrls.length > 0) {
+    params.set("lan", extraUrls.join(","));
+  }
+  if (payload.relayUrl && payload.relayUrl.trim().length > 0) {
+    params.set("relay", payload.relayUrl.trim());
+    params.set("r", roomId);
+  }
+  params.set("c", pairingCode);
+
+  return `${base}?${params.toString()}#k=${secretKeyBase64Url}`;
+}
+
 /**
  * Parses a RiftLink pairing string from any supported format:
- * - https://<host>/pair?...#key=<secret>
- * - http://<host>/pair?...#key=<secret>
- * - riftlink://pair?...#key=<secret>
+ * - Compact v2: https://<host>/?t=<subd>&l=<ip>&c=<code>#k=<secret>
+ * - Legacy v1:  https://<host>/pair?lan=...&room=...&code=...#key=<secret>
+ * - Deep link:  riftlink://pair?...#key=<secret> (or #k=<secret>)
  * - Raw JSON PairingPayload string
  */
 export function parsePairingInput(input: string): PairingPayload {
@@ -375,35 +461,78 @@ export function parsePairingInput(input: string): PairingPayload {
 
   const hashContent = parsedUrl.hash.replace(/^#/, "");
   const hashParams = new URLSearchParams(hashContent);
-  const secretKeyBase64Url = hashParams.get("key")?.trim() ?? "";
+  const secretKeyBase64Url = (
+    hashParams.get("key") ??
+    hashParams.get("k") ??
+    ""
+  ).trim();
 
   if (!secretKeyBase64Url) {
     throw new Error("Pairing URL is missing secret key in #key=... hash fragment");
   }
   decodeSecretKey(secretKeyBase64Url);
 
-  const roomId = parsedUrl.searchParams.get("room")?.trim() ?? "";
-  const pairingCode = parsedUrl.searchParams.get("code")?.trim().toUpperCase() ?? "";
+  const pairingCode = (
+    parsedUrl.searchParams.get("code") ??
+    parsedUrl.searchParams.get("c") ??
+    ""
+  )
+    .trim()
+    .toUpperCase();
+  const explicitRoomId = (
+    parsedUrl.searchParams.get("room") ??
+    parsedUrl.searchParams.get("r") ??
+    ""
+  ).trim();
   const relayUrl = parsedUrl.searchParams.get("relay")?.trim() ?? "";
+  const tunnelSubdomain = parsedUrl.searchParams.get("t")?.trim().toLowerCase() ?? "";
+  const compactLanParam = parsedUrl.searchParams.get("l")?.trim() ?? "";
   const lanParam = parsedUrl.searchParams.get("lan") ?? "";
   const bridgeName = parsedUrl.searchParams.get("name")?.trim() ?? "";
 
-  if (!roomId) {
+  const lanUrls: string[] = [];
+  if (tunnelSubdomain && /^[a-z0-9-]+$/i.test(tunnelSubdomain)) {
+    lanUrls.push(`wss://${tunnelSubdomain}.trycloudflare.com/ws`);
+  }
+  if (compactLanParam) {
+    for (const part of compactLanParam.split(",")) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      if (cleaned.startsWith("ws://") || cleaned.startsWith("wss://")) {
+        lanUrls.push(cleaned);
+      } else if (cleaned.includes(":")) {
+        lanUrls.push(`ws://${cleaned}/ws`);
+      } else {
+        lanUrls.push(`ws://${cleaned}:${DEFAULT_BRIDGE_LAN_PORT}/ws`);
+      }
+    }
+  }
+  for (const part of lanParam.split(",")) {
+    const cleaned = part.trim();
+    if (cleaned.length > 0 && !lanUrls.includes(cleaned)) {
+      lanUrls.push(cleaned);
+    }
+  }
+
+  const hasCompactDirectEndpoint = tunnelSubdomain.length > 0 || compactLanParam.length > 0;
+  const resolvedCode = pairingCode || (hasCompactDirectEndpoint ? "DIRECT" : "");
+  const resolvedRoomId =
+    explicitRoomId ||
+    (resolvedCode && (hasCompactDirectEndpoint || parsedUrl.searchParams.has("c"))
+      ? `room-${resolvedCode.toLowerCase()}`
+      : "");
+
+  if (!resolvedRoomId) {
     throw new Error("Pairing URL is missing required 'room' query parameter");
   }
-  if (!pairingCode) {
+  if (!resolvedCode) {
     throw new Error("Pairing URL is missing required 'code' query parameter");
   }
 
-  const lanUrls = lanParam
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-
   const result: PairingPayload = {
     lanUrls,
-    roomId,
-    pairingCode,
+    roomId: resolvedRoomId,
+    pairingCode: resolvedCode,
     secretKeyBase64Url,
   };
 

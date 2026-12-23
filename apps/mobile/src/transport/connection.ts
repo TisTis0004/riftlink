@@ -957,6 +957,10 @@ export class RiftLinkConnection {
         this.callbacks.onSnapshot(msg.snapshot, msg.deviceToken, msg.bridgeName);
         break;
       }
+      case "state.snapshot": {
+        this.callbacks.onSnapshot(msg.snapshot, this.deviceToken);
+        break;
+      }
       case "auth.revoked": {
         this.handleRevoked(msg.reason);
         break;

@@ -107,9 +107,12 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       render(<App />);
 
       // =========================================================================
-      // 1. PAIRING & 2-HOP CONNECTION BAR
+      // 1. SIMPLIFIED PAIRING & CLEAN CONNECTION BAR
       // =========================================================================
       expect(screen.getByTestId("pairing-screen")).toBeTruthy();
+      expect(screen.getByTestId("pairing-screen").textContent).toContain(
+        "End-to-end encrypted & private"
+      );
 
       const pairInput = screen.getByTestId("pair-input");
       fireEvent.change(pairInput, { target: { value: pairingUrl } });
@@ -123,11 +126,8 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
         { timeout: 6000 }
       );
 
-      expect(screen.getByTestId("connection-hop-1").textContent).toContain(
-        "LAN"
-      );
-      expect(screen.getByTestId("connection-hop-2").textContent).toContain(
-        "Mock LCU"
+      expect(screen.getByTestId("connection-bar").textContent).toMatch(
+        /Demo Mode|League Ready/i
       );
       expect(useRiftStore.getState().summoner?.gameName).toBe("HextechPilot");
 
@@ -170,12 +170,25 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       });
 
       // =========================================================================
-      // 3. LOBBY, LANE PREFERENCES, QUEUE START/CANCEL & INCOMING PARTY INVITES
+      // 3. LEAGUE PLAY HIERARCHY, LOBBY, LANES, QUEUE & INCOMING PARTY INVITES
       // =========================================================================
       fireEvent.click(screen.getByTestId("nav-tab-lobby"));
 
       await waitFor(() => {
         expect(screen.getByTestId("lobby-screen")).toBeTruthy();
+        expect(screen.getByTestId("mode-card-sr")).toBeTruthy();
+        expect(screen.getByTestId("mode-card-aram")).toBeTruthy();
+        expect(screen.getByTestId("mode-card-other")).toBeTruthy();
+        expect(screen.getByTestId("create-lobby-420")).toBeTruthy();
+      });
+
+      // Switch to ARAM mode -> verify ARAM queue -> switch back to Summoner's Rift
+      fireEvent.click(screen.getByTestId("mode-card-aram"));
+      await waitFor(() => {
+        expect(screen.getByTestId("create-lobby-450")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("mode-card-sr"));
+      await waitFor(() => {
         expect(screen.getByTestId("create-lobby-420")).toBeTruthy();
       });
 
@@ -336,6 +349,9 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       expect(screen.getByTestId("champ-select-phase-title").textContent).toBe(
         "YOUR TURN TO BAN"
       );
+      // Verify animated glowing active-turn ring is shown around active local drafter
+      const localCellId = useRiftStore.getState().champSelect!.localPlayerCellId;
+      expect(screen.getByTestId(`active-turn-ring-${localCellId}`)).toBeTruthy();
 
       // Verify banned (Zed 238, Yasuo 157) and picked (Lee Sin 64, Aatrox 266) cells are disabled
       const zedCell = screen.getByTestId("champ-cell-238");

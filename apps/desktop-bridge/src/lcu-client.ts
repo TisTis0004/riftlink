@@ -178,6 +178,7 @@ export class LcuClient extends EventEmitter {
   private ws: WebSocket | null = null;
   private active = false;
   private connected = false;
+  private restReachable = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -194,6 +195,7 @@ export class LcuClient extends EventEmitter {
     } else {
       this.httpsAgent = new https.Agent({
         rejectUnauthorized: false,
+        checkServerIdentity: () => undefined,
         keepAlive: true,
       });
     }
@@ -204,12 +206,27 @@ export class LcuClient extends EventEmitter {
   }
 
   isConnected(): boolean {
-    return this.connected;
+    return this.connected || this.restReachable;
   }
 
-  connect(): Promise<void> {
+  async probeRestReachable(): Promise<boolean> {
+    try {
+      await this.request<unknown>("GET", "/lol-gameflow/v1/gameflow-phase");
+      return true;
+    } catch {
+      // Fall back to current-summoner probe
+    }
+    try {
+      await this.request<unknown>("GET", "/lol-summoner/v1/current-summoner");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async connect(): Promise<void> {
     if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      return Promise.resolve();
+      return;
     }
 
     if (!this.httpsAgent && !this.httpAgent) {
@@ -219,15 +236,29 @@ export class LcuClient extends EventEmitter {
     this.active = true;
     this.clearReconnectTimer();
 
-    return this.openWebSocket(true);
+    try {
+      await this.openWebSocket(true);
+    } catch (wsErr) {
+      if (!this.active) {
+        throw wsErr;
+      }
+      const reachable = await this.probeRestReachable();
+      if (!reachable || !this.active) {
+        throw wsErr;
+      }
+      this.restReachable = true;
+      this.emit("connected");
+      this.scheduleReconnect();
+    }
   }
 
   disconnect(): void {
     this.active = false;
     this.clearReconnectTimer();
 
-    const wasConnected = this.connected;
+    const wasConnected = this.isConnected();
     this.connected = false;
+    this.restReachable = false;
 
     if (this.ws) {
       const socket = this.ws;
@@ -294,12 +325,21 @@ export class LcuClient extends EventEmitter {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
 
-      const socket = new WebSocket(url, {
+      const wsOptions: WebSocket.ClientOptions = {
         headers: {
           Authorization: this.authHeader,
         },
         rejectUnauthorized: false,
-      });
+        // Node/Bun TLS expects `undefined` (no Error), though @types/ws types it as boolean
+        checkServerIdentity: (() =>
+          undefined) as unknown as WebSocket.ClientOptions["checkServerIdentity"],
+        handshakeTimeout: 5_000,
+        ...(this.credentials.protocol !== "http" && this.httpsAgent
+          ? { agent: this.httpsAgent }
+          : {}),
+      };
+
+      const socket = new WebSocket(url, wsOptions);
 
       this.ws = socket;
 
@@ -315,6 +355,7 @@ export class LcuClient extends EventEmitter {
 
         this.reconnectAttempt = 0;
         this.connected = true;
+        this.restReachable = true;
 
         try {
           socket.send(JSON.stringify([5, "OnJsonApiEvent"]));
@@ -351,8 +392,11 @@ export class LcuClient extends EventEmitter {
           this.ws = null;
         }
 
-        const wasConnected = this.connected;
+        const wasWsConnected = this.connected;
         this.connected = false;
+        if (wasWsConnected) {
+          this.restReachable = false;
+        }
 
         if (!settled) {
           settled = true;
@@ -363,7 +407,7 @@ export class LcuClient extends EventEmitter {
           }
         }
 
-        if (wasConnected) {
+        if (wasWsConnected) {
           this.emit("disconnected");
         }
 
@@ -457,11 +501,13 @@ export class LcuClient extends EventEmitter {
       if (!this.httpsAgent) {
         this.httpsAgent = new https.Agent({
           rejectUnauthorized: false,
+          checkServerIdentity: () => undefined,
           keepAlive: true,
         });
       }
       requestOptions.agent = this.httpsAgent;
       requestOptions.rejectUnauthorized = false;
+      requestOptions.checkServerIdentity = () => undefined;
     }
 
     return new Promise<T>((resolve, reject) => {

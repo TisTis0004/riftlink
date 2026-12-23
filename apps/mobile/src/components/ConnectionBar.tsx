@@ -1,6 +1,6 @@
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { RefreshCw, Wifi, Globe, Radio } from "lucide-react";
+import { RefreshCw, Settings } from "lucide-react";
 import type { GameflowPhase } from "@riftlink/shared";
 import { useRiftStore } from "../state/store";
 import { HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
@@ -10,54 +10,37 @@ export interface ConnectionBarProps {
   testID?: string;
 }
 
-function formatPhaseLabel(phase: GameflowPhase): string {
+function getActivePhaseLabel(
+  phase: GameflowPhase,
+  isMockLcu: boolean
+): string {
   switch (phase) {
     case "None":
-      return "Idle";
+      return isMockLcu ? "Demo Mode" : "League Ready";
     case "Lobby":
-      return "Lobby";
+      return "In Lobby";
     case "Matchmaking":
-      return "In Queue";
+      return "Finding Match";
     case "ReadyCheck":
-      return "Ready Check";
+      return "Match Found";
     case "ChampSelect":
-      return "Champ Select";
+      return "Champion Select";
     case "GameStart":
-      return "Launching";
+      return "Launching Game";
     case "InProgress":
       return "In Game";
     case "Reconnect":
       return "Reconnect";
     case "WaitingForStats":
-      return "Post-Game";
     case "PreEndOfGame":
     case "EndOfGame":
-      return "End of Game";
+      return "Post-Game";
     case "CheckedIntoTournament":
       return "Clash";
     case "FailedToLaunch":
       return "Launch Failed";
     default:
-      return String(phase);
-  }
-}
-
-function getPhaseAccent(phase: GameflowPhase): string {
-  switch (phase) {
-    case "ReadyCheck":
-      return HEXTECH.cyan;
-    case "ChampSelect":
-      return HEXTECH.gold;
-    case "Matchmaking":
-      return HEXTECH.cyan;
-    case "InProgress":
-    case "GameStart":
-      return HEXTECH.green;
-    case "FailedToLaunch":
-    case "Reconnect":
-      return HEXTECH.crimson;
-    default:
-      return HEXTECH.textSecondary;
+      return isMockLcu ? "Demo Mode" : "League Ready";
   }
 }
 
@@ -66,7 +49,6 @@ export const ConnectionBar: React.FC<ConnectionBarProps> = ({
   testID = "connection-bar",
 }) => {
   const connectionMode = useRiftStore((s) => s.connectionMode);
-  const latencyMs = useRiftStore((s) => s.latencyMs);
   const lcuConnected = useRiftStore((s) => s.lcuConnected);
   const isMockLcu = useRiftStore((s) => s.isMockLcu);
   const gameflowPhase = useRiftStore((s) => s.gameflowPhase);
@@ -75,135 +57,94 @@ export const ConnectionBar: React.FC<ConnectionBarProps> = ({
 
   const isOnline = connectionMode === "lan" || connectionMode === "relay";
 
-  const hop1 = (() => {
-    switch (connectionMode) {
-      case "lan":
-        return {
-          dotColor: HEXTECH.green,
-          label:
-            latencyMs !== null ? `LAN · ${latencyMs}ms` : "LAN",
-          icon: <Wifi size={12} color={HEXTECH.green} />,
-        };
-      case "relay":
-        return {
-          dotColor: HEXTECH.cyan,
-          label:
-            latencyMs !== null ? `Relay · ${latencyMs}ms` : "Relay",
-          icon: <Globe size={12} color={HEXTECH.cyan} />,
-        };
-      case "connecting":
-        return {
-          dotColor: HEXTECH.amber,
-          label: "Connecting...",
-          icon: <Radio size={12} color={HEXTECH.amber} />,
-        };
-      case "reconnecting":
-        return {
-          dotColor: HEXTECH.amber,
-          label: "Reconnecting...",
-          icon: <Radio size={12} color={HEXTECH.amber} />,
-        };
-      default:
-        return {
-          dotColor: HEXTECH.crimson,
-          label: "Disconnected",
-          icon: <Radio size={12} color={HEXTECH.crimson} />,
-        };
-    }
-  })();
-
-  const hop2 = (() => {
-    if (lcuConnected && !isMockLcu) {
+  const status = (() => {
+    if (isOnline && lcuConnected) {
       return {
         dotColor: HEXTECH.green,
-        label: "LCU Live",
+        textColor: HEXTECH.goldLight,
+        label: getActivePhaseLabel(gameflowPhase, isMockLcu),
       };
     }
-    if (lcuConnected && isMockLcu) {
+    if (isOnline && !lcuConnected) {
       return {
-        dotColor: HEXTECH.purple,
-        label: "Mock LCU",
+        dotColor: HEXTECH.amber,
+        textColor: HEXTECH.amber,
+        label: "PC Connected · Open League",
+      };
+    }
+    if (connectionMode === "connecting" || connectionMode === "reconnecting") {
+      return {
+        dotColor: HEXTECH.amber,
+        textColor: HEXTECH.textSecondary,
+        label: "Connecting...",
       };
     }
     return {
-      dotColor: HEXTECH.amber,
-      label: "Waiting for LeagueClientUx.exe",
+      dotColor: HEXTECH.textMuted,
+      textColor: HEXTECH.textMuted,
+      label: "Offline",
     };
   })();
-
-  const phaseAccent = getPhaseAccent(gameflowPhase);
-  const phaseLabel = formatPhaseLabel(gameflowPhase);
 
   return (
     <View testID={testID} style={styles.bar}>
       <Pressable
+        testID="connection-status-pill"
         onPress={onPressSettings}
         disabled={!onPressSettings}
-        style={styles.hopsContainer}
         accessibilityRole="button"
-        accessibilityLabel="Connection status"
+        accessibilityLabel={`Status: ${status.label}`}
+        style={({ pressed }: { pressed: boolean }) => [
+          styles.statusPill,
+          pressed && onPressSettings ? styles.statusPillPressed : null,
+        ]}
       >
-        {/* Hop 1: Phone ↔ PC */}
-        <View style={styles.hopPill} testID="connection-hop-1">
-          <View style={[styles.dot, { backgroundColor: hop1.dotColor }]} />
-          {hop1.icon}
-          <Text style={styles.hopPrefix}>Phone↔PC</Text>
-          <Text
-            style={[styles.hopValue, { color: hop1.dotColor }]}
-            numberOfLines={1}
-          >
-            {hop1.label}
-          </Text>
-        </View>
-
-        {/* Hop 2: PC ↔ League */}
-        <View style={styles.hopPill} testID="connection-hop-2">
-          <View style={[styles.dot, { backgroundColor: hop2.dotColor }]} />
-          <Text style={styles.hopPrefix}>PC↔LoL</Text>
-          <Text
-            style={[styles.hopValue, { color: hop2.dotColor }]}
-            numberOfLines={1}
-          >
-            {hop2.label}
-          </Text>
-        </View>
+        <View style={[styles.dot, { backgroundColor: status.dotColor }]} />
+        <Text
+          style={[styles.statusText, { color: status.textColor }]}
+          numberOfLines={1}
+        >
+          {status.label}
+        </Text>
       </Pressable>
 
-      <View style={styles.rightSection}>
-        <View
-          testID="connection-phase-badge"
-          style={[styles.phaseBadge, { borderColor: phaseAccent }]}
-        >
-          <Text style={[styles.phaseText, { color: phaseAccent }]} numberOfLines={1}>
-            {phaseLabel}
-          </Text>
-        </View>
+      <View style={styles.actions}>
+        {isOnline ? (
+          <Pressable
+            testID="connection-bar-resync-btn"
+            accessibilityRole="button"
+            accessibilityLabel="Refresh state"
+            disabled={isSyncing}
+            onPress={() => {
+              void resyncFullState();
+            }}
+            style={({ pressed }: { pressed: boolean }) => [
+              styles.iconButton,
+              isSyncing && styles.iconButtonDisabled,
+              pressed && styles.iconButtonPressed,
+            ]}
+          >
+            <RefreshCw
+              size={15}
+              color={isSyncing ? HEXTECH.cyan : HEXTECH.gold}
+            />
+          </Pressable>
+        ) : null}
 
-        <Pressable
-          testID="connection-resync-btn"
-          accessibilityRole="button"
-          accessibilityLabel="Resync state from PC"
-          disabled={!isOnline || isSyncing}
-          onPress={() => {
-            void resyncFullState();
-          }}
-          style={({ pressed }: { pressed: boolean }) => [
-            styles.resyncButton,
-            (!isOnline || isSyncing) && styles.resyncDisabled,
-            pressed && styles.resyncPressed,
-          ]}
-        >
-          <RefreshCw
-            size={15}
-            color={
-              !isOnline
-                ? HEXTECH.textMuted
-                : isSyncing
-                  ? HEXTECH.cyan
-                  : HEXTECH.gold
-            }
-          />
-        </Pressable>
+        {onPressSettings ? (
+          <Pressable
+            testID="connection-bar-settings-btn"
+            accessibilityRole="button"
+            accessibilityLabel="Open settings"
+            onPress={onPressSettings}
+            style={({ pressed }: { pressed: boolean }) => [
+              styles.iconButton,
+              pressed && styles.iconButtonPressed,
+            ]}
+          >
+            <Settings size={15} color={HEXTECH.textSecondary} />
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );
@@ -216,66 +157,45 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     backgroundColor: HEXTECH.surface,
     borderBottomWidth: 1,
-    borderBottomColor: HEXTECH.borderGold,
-    paddingHorizontal: 10,
+    borderBottomColor: HEXTECH.border,
+    paddingHorizontal: 12,
     paddingVertical: 6,
     minHeight: TOUCH_TARGET.min,
     gap: 8,
   },
-  hopsContainer: {
-    flex: 1,
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-  },
-  hopPill: {
+  statusPill: {
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: HEXTECH.surfaceElevated,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     borderRadius: RADIUS.pill,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    gap: 4,
-    maxWidth: "100%",
-  },
-  dot: {
-    width: 7,
-    height: 7,
-    borderRadius: RADIUS.pill,
-  },
-  hopPrefix: {
-    color: HEXTECH.textMuted,
-    fontSize: 10,
-    fontWeight: "600",
-    letterSpacing: 0.3,
-  },
-  hopValue: {
-    fontSize: 11,
-    fontWeight: "700",
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    gap: 8,
     flexShrink: 1,
   },
-  rightSection: {
+  statusPillPressed: {
+    backgroundColor: HEXTECH.surfaceHover,
+    borderColor: HEXTECH.borderGold,
+  },
+  dot: {
+    width: 8,
+    height: 8,
+    borderRadius: RADIUS.pill,
+  },
+  statusText: {
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 0.2,
+    flexShrink: 1,
+  },
+  actions: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
   },
-  phaseBadge: {
-    borderWidth: 1,
-    borderRadius: RADIUS.sm,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    backgroundColor: HEXTECH.bg,
-  },
-  phaseText: {
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: 0.4,
-    textTransform: "uppercase",
-  },
-  resyncButton: {
+  iconButton: {
     width: 36,
     height: 36,
     borderRadius: RADIUS.sm,
@@ -285,11 +205,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  resyncPressed: {
+  iconButtonPressed: {
     backgroundColor: HEXTECH.surfaceHover,
     borderColor: HEXTECH.gold,
   },
-  resyncDisabled: {
+  iconButtonDisabled: {
     opacity: 0.45,
   },
 });

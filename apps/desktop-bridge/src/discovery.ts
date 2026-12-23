@@ -28,23 +28,49 @@ export interface ProcessQueryEntry {
   processId: number;
   executablePath?: string;
   commandLine?: string;
+  lockfileContent?: string;
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 2000;
-const COMMAND_TIMEOUT_MS = 5000;
+const COMMAND_TIMEOUT_MS = 12_000;
 const COMMAND_MAX_BUFFER = 4 * 1024 * 1024;
 
-const WINDOWS_FALLBACK_LOCKFILES = [
-  "C:\\Riot Games\\League of Legends\\lockfile",
-  "D:\\Riot Games\\League of Legends\\lockfile",
-  "E:\\Riot Games\\League of Legends\\lockfile",
+const WINDOWS_FALLBACK_DRIVES = ["C:", "D:", "E:", "F:", "G:"] as const;
+const WINDOWS_FALLBACK_SUBPATHS = [
+  "\\Riot Games\\League of Legends\\lockfile",
+  "\\Games\\League of Legends\\lockfile",
+  "\\League of Legends\\lockfile",
 ] as const;
+
+export const WINDOWS_FALLBACK_LOCKFILES: readonly string[] =
+  WINDOWS_FALLBACK_SUBPATHS.flatMap((subpath) =>
+    WINDOWS_FALLBACK_DRIVES.map((drive) => `${drive}${subpath}`)
+  );
 
 const MACOS_FALLBACK_LOCKFILE =
   "/Applications/League of Legends.app/Contents/LoL/lockfile";
 
-const POWERSHELL_CIM_SCRIPT =
-  'Get-CimInstance Win32_Process -Filter "Name = \'LeagueClientUx.exe\'" | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress';
+const POWERSHELL_CIM_SCRIPT = [
+  "$r=@();$seen=@{};",
+  "function Read-Lf($p){",
+  "if(-not $p){return $null};",
+  "$lf=Join-Path (Split-Path $p -Parent) 'lockfile';",
+  "if(-not (Test-Path -LiteralPath $lf)){return $null};",
+  "try{$fs=[System.IO.File]::Open($lf,'Open','Read','ReadWrite,Delete');",
+  "$sr=New-Object System.IO.StreamReader($fs);",
+  "try{$sr.ReadToEnd()}finally{$sr.Close();$fs.Close()}}catch{$null}",
+  "};",
+  "try{foreach($c in @(Get-CimInstance Win32_Process -Filter \"Name = 'LeagueClientUx.exe'\" -ErrorAction SilentlyContinue)){",
+  "if($c){$seen[[int]$c.ProcessId]=$true;",
+  "$r+=[PSCustomObject]@{ProcessId=[int]$c.ProcessId;ExecutablePath=$c.ExecutablePath;CommandLine=$c.CommandLine;LockfileContent=(Read-Lf $c.ExecutablePath)}}",
+  "}}catch{};",
+  "try{foreach($p in @(Get-Process -Name 'LeagueClientUx','LeagueClient' -ErrorAction SilentlyContinue)){",
+  "if($p -and -not $seen.ContainsKey([int]$p.Id)){",
+  "$ep=$null;try{$ep=$p.Path}catch{};",
+  "$r+=[PSCustomObject]@{ProcessId=[int]$p.Id;ExecutablePath=$ep;CommandLine=$null;LockfileContent=(Read-Lf $ep)}}",
+  "}}catch{};",
+  "if($r.Count -gt 0){$r|ConvertTo-Json -Compress}",
+].join("");
 
 const defaultFsAdapter: FsAdapter = {
   existsSync: (p: string) => fs.existsSync(p),
@@ -255,6 +281,7 @@ export function parsePowerShellCimOutput(stdout: string): ProcessQueryEntry[] {
 
     const rawExec = record.ExecutablePath ?? record.executablePath;
     const rawCmd = record.CommandLine ?? record.commandLine;
+    const rawLockfile = record.LockfileContent ?? record.lockfileContent;
 
     const entry: ProcessQueryEntry = { processId: pid };
     if (typeof rawExec === "string" && rawExec.trim().length > 0) {
@@ -262,6 +289,9 @@ export function parsePowerShellCimOutput(stdout: string): ProcessQueryEntry[] {
     }
     if (typeof rawCmd === "string" && rawCmd.trim().length > 0) {
       entry.commandLine = rawCmd.trim();
+    }
+    if (typeof rawLockfile === "string" && rawLockfile.trim().length > 0) {
+      entry.lockfileContent = rawLockfile;
     }
     results.push(entry);
   }
@@ -427,9 +457,22 @@ export function parseWmicCsvOutput(stdout: string): ProcessQueryEntry[] {
   return parseWmicCsvFormat(lines);
 }
 
+function normalizeWindowsInstallPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.includes("\\")) {
+    const normalized = trimmed.replace(/\//g, "\\");
+    // Strip trailing backslashes unless it's a bare drive root like "C:\"
+    return /^[A-Za-z]:\\+$/.test(normalized)
+      ? `${normalized.slice(0, 2)}\\`
+      : normalized.replace(/\\+$/, "");
+  }
+  return trimmed.replace(/\/+$/, "") || "/";
+}
+
 /**
  * Extracts `product_install_full_path` from Riot Client's
- * `league_of_legends.live.product_settings.yaml`.
+ * `league_of_legends.live.product_settings.yaml`, normalizing `/` -> `\` on Windows paths.
  */
 export function parseRiotProductSettingsYaml(content: string): string | null {
   if (typeof content !== "string") return null;
@@ -468,10 +511,98 @@ export function parseRiotProductSettingsYaml(content: string): string | null {
       }
     }
 
-    return value.trim() || null;
+    const normalized = normalizeWindowsInstallPath(value);
+    return normalized || null;
   }
 
   return null;
+}
+
+/**
+ * Extracts candidate League of Legends install directories from Riot Client's
+ * `C:\ProgramData\Riot Games\RiotClientInstalls.json`.
+ */
+export function parseRiotClientInstallsJson(content: string): string[] {
+  if (typeof content !== "string") return [];
+  const cleaned = stripBom(content).trim();
+  if (!cleaned) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return [];
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return [];
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const priorityLeagueDirs: string[] = [];
+  const otherAssociatedDirs: string[] = [];
+  const derivedParentDirs: string[] = [];
+
+  const maybeAddDerivedFromRiotClientExe = (exePath: unknown) => {
+    if (typeof exePath !== "string" || exePath.trim().length === 0) return;
+    const norm = normalizeWindowsInstallPath(exePath);
+    if (!norm) return;
+    const rcDir = path.win32.dirname(norm);
+    const parentDir = path.win32.dirname(rcDir);
+    if (parentDir && parentDir !== rcDir) {
+      derivedParentDirs.push(path.win32.join(parentDir, "League of Legends"));
+    }
+  };
+
+  if (
+    record.associated_client &&
+    typeof record.associated_client === "object" &&
+    !Array.isArray(record.associated_client)
+  ) {
+    for (const [clientPath, riotClientExe] of Object.entries(
+      record.associated_client as Record<string, unknown>
+    )) {
+      const norm = normalizeWindowsInstallPath(clientPath);
+      if (norm) {
+        const lower = norm.toLowerCase();
+        if (lower.includes("league") || lower.endsWith("\\lol")) {
+          priorityLeagueDirs.push(norm);
+        } else {
+          otherAssociatedDirs.push(norm);
+        }
+      }
+      maybeAddDerivedFromRiotClientExe(riotClientExe);
+    }
+  }
+
+  for (const key of ["rc_default", "rc_live", "rc_beta", "rc_esports"]) {
+    maybeAddDerivedFromRiotClientExe(record[key]);
+  }
+
+  if (
+    record.patchlines &&
+    typeof record.patchlines === "object" &&
+    !Array.isArray(record.patchlines)
+  ) {
+    for (const val of Object.values(record.patchlines as Record<string, unknown>)) {
+      maybeAddDerivedFromRiotClientExe(val);
+    }
+  }
+
+  const seen = new Set<string>();
+  const results: string[] = [];
+  for (const dir of [
+    ...priorityLeagueDirs,
+    ...derivedParentDirs,
+    ...otherAssociatedDirs,
+  ]) {
+    const key = dir.toLowerCase();
+    if (!dir || seen.has(key)) continue;
+    seen.add(key);
+    results.push(dir);
+  }
+
+  return results;
 }
 
 function tryReadLockfile(
@@ -509,7 +640,18 @@ function resolveEntriesToCredentials(
     if (creds) return creds;
   }
 
-  // Second pass: UAC-elevated Admin League while Bridge runs as standard user
+  // Second pass: shared-read lockfile content captured inside PowerShell
+  // (works even when LeagueClient.exe holds an active Windows file-share lock)
+  for (const entry of entries) {
+    if (!entry.lockfileContent) continue;
+    const lockfilePath = entry.executablePath
+      ? path.win32.join(path.win32.dirname(entry.executablePath), "lockfile")
+      : undefined;
+    const creds = parseLockfileContent(entry.lockfileContent, lockfilePath);
+    if (creds) return creds;
+  }
+
+  // Third pass: UAC-elevated Admin League while Bridge runs as standard user
   // yields empty CommandLine but often still exposes ExecutablePath -> check adjacent lockfile!
   for (const entry of entries) {
     if (!entry.executablePath) continue;
@@ -522,6 +664,76 @@ function resolveEntriesToCredentials(
   }
 
   return null;
+}
+
+function collectWindowsFastLockfileCandidates(
+  options: DiscoveryOptions,
+  fsAdapter: FsAdapter,
+  env: Record<string, string | undefined>
+): string[] {
+  const candidates: string[] = [];
+
+  if (options.customInstallDir && options.customInstallDir.trim().length > 0) {
+    const normalizedCustom = normalizeWindowsInstallPath(options.customInstallDir);
+    if (normalizedCustom) {
+      candidates.push(path.win32.join(normalizedCustom, "lockfile"));
+    }
+  }
+
+  const programData =
+    env.PROGRAMDATA || env.ProgramData || "C:\\ProgramData";
+
+  // Riot Client product_settings.yaml
+  const productSettingsPath = path.win32.join(
+    programData,
+    "Riot Games",
+    "Metadata",
+    "league_of_legends.live",
+    "league_of_legends.live.product_settings.yaml"
+  );
+  try {
+    if (fsAdapter.existsSync(productSettingsPath)) {
+      const yamlContent = fsAdapter.readFileSync(productSettingsPath, "utf8");
+      const installPath = parseRiotProductSettingsYaml(yamlContent);
+      if (installPath) {
+        candidates.push(path.win32.join(installPath, "lockfile"));
+      }
+    }
+  } catch {
+    // Ignore unreadable Riot metadata file and continue
+  }
+
+  // Riot Client RiotClientInstalls.json
+  const installsJsonPath = path.win32.join(
+    programData,
+    "Riot Games",
+    "RiotClientInstalls.json"
+  );
+  try {
+    if (fsAdapter.existsSync(installsJsonPath)) {
+      const jsonContent = fsAdapter.readFileSync(installsJsonPath, "utf8");
+      const dirs = parseRiotClientInstallsJson(jsonContent);
+      for (const dir of dirs) {
+        candidates.push(path.win32.join(dir, "lockfile"));
+      }
+    }
+  } catch {
+    // Ignore unreadable RiotClientInstalls.json and continue
+  }
+
+  for (const fallback of WINDOWS_FALLBACK_LOCKFILES) {
+    candidates.push(fallback);
+  }
+
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (const lockfilePath of candidates) {
+    const key = lockfilePath.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(lockfilePath);
+  }
+  return deduped;
 }
 
 /**
@@ -543,7 +755,18 @@ export async function discoverLcuCredentials(
   }
 
   if (platform === "win32") {
-    // 1. Primary Windows method: PowerShell CIM
+    // 1. Fast lockfile discovery FIRST (<1ms, avoids spawning PowerShell when lockfile is readable)
+    const fastLockfiles = collectWindowsFastLockfileCandidates(
+      options,
+      fsAdapter,
+      env
+    );
+    for (const lockfilePath of fastLockfiles) {
+      const creds = tryReadLockfile(lockfilePath, fsAdapter);
+      if (creds) return creds;
+    }
+
+    // 2. Windows PowerShell CIM + Get-Process + shared-read lockfile fallback
     const psResult = await commandRunner("powershell.exe", [
       "-NoProfile",
       "-NonInteractive",
@@ -563,7 +786,7 @@ export async function discoverLcuCredentials(
       if (creds) return creds;
     }
 
-    // 2. WMIC fallback (older Windows systems or restricted PowerShell)
+    // 3. WMIC fallback (older Windows systems or restricted PowerShell)
     const wmicResult = await commandRunner("wmic", [
       "PROCESS",
       "WHERE",
@@ -576,52 +799,6 @@ export async function discoverLcuCredentials(
     if (wmicResult.exitCode === 0 && wmicResult.stdout.trim().length > 0) {
       const entries = parseWmicCsvOutput(wmicResult.stdout);
       const creds = resolveEntriesToCredentials(entries, "wmic", fsAdapter);
-      if (creds) return creds;
-    }
-
-    // 3. Lockfile fallback priority list
-    const candidates: string[] = [];
-
-    if (options.customInstallDir && options.customInstallDir.trim().length > 0) {
-      candidates.push(
-        path.win32.join(options.customInstallDir.trim(), "lockfile")
-      );
-    }
-
-    const programData =
-      env.PROGRAMDATA || env.ProgramData || "C:\\ProgramData";
-    const productSettingsPath = path.win32.join(
-      programData,
-      "Riot Games",
-      "Metadata",
-      "league_of_legends.live",
-      "league_of_legends.live.product_settings.yaml"
-    );
-
-    try {
-      if (fsAdapter.existsSync(productSettingsPath)) {
-        const yamlContent = fsAdapter.readFileSync(productSettingsPath, "utf8");
-        const installPath = parseRiotProductSettingsYaml(yamlContent);
-        if (installPath) {
-          const normalizedInstall = installPath.replace(/\//g, "\\");
-          candidates.push(path.win32.join(normalizedInstall, "lockfile"));
-        }
-      }
-    } catch {
-      // Ignore unreadable Riot metadata file and continue to drive fallbacks
-    }
-
-    for (const fallback of WINDOWS_FALLBACK_LOCKFILES) {
-      candidates.push(fallback);
-    }
-
-    const seen = new Set<string>();
-    for (const lockfilePath of candidates) {
-      const key = lockfilePath.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-
-      const creds = tryReadLockfile(lockfilePath, fsAdapter);
       if (creds) return creds;
     }
 

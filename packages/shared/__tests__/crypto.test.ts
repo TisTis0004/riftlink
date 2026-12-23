@@ -6,6 +6,7 @@ import {
   PAIRING_CODE_LENGTH,
   ROOM_ID_BYTE_LENGTH,
   SECRET_KEY_BYTE_LENGTH,
+  buildCompactPairingUrl,
   buildPairingUrl,
   decodeBase64Url,
   decodeSecretKey,
@@ -288,6 +289,36 @@ describe("@riftlink/shared crypto", () => {
       // Round-trip back via parsePairingInput
       const roundTripped = parsePairingInput(urlStr);
       expect(roundTripped).toEqual(payload);
+    });
+
+    it("buildCompactPairingUrl produces ultra-short (<135 char) QR URLs and round-trips cleanly", () => {
+      const creds = generateSessionCredentials();
+      const compactUrl = buildCompactPairingUrl({
+        pwaBaseUrl: "https://tistis0004.github.io/riftlink",
+        lanUrls: [
+          "wss://swift-gold-fox-42.trycloudflare.com/ws",
+          "ws://192.168.1.50:47820/ws",
+          "ws://172.24.160.1:47820/ws",
+        ],
+        roomId: creds.roomId,
+        pairingCode: creds.pairingCode,
+        secretKeyBase64Url: creds.secretKeyBase64Url,
+        bridgeName: "DESKTOP-GAMING-RIG (RiftLink)",
+      });
+
+      expect(compactUrl.length).toBeLessThan(135);
+      const parsedUrl = new URL(compactUrl);
+      expect(parsedUrl.search).not.toContain(creds.secretKeyBase64Url);
+      expect(parsedUrl.hash).toBe(`#k=${creds.secretKeyBase64Url}`);
+
+      const decoded = parsePairingInput(compactUrl);
+      expect(decoded.secretKeyBase64Url).toBe(creds.secretKeyBase64Url);
+      expect(decoded.pairingCode).toBe(creds.pairingCode);
+      expect(decoded.lanUrls).toEqual([
+        "wss://swift-gold-fox-42.trycloudflare.com/ws",
+        "ws://192.168.1.50:47820/ws",
+      ]);
+      expect(decoded.pwaBaseUrl).toBe("https://tistis0004.github.io/riftlink");
     });
 
     it("derives https/http pair base from relayUrl or falls back to riftlink://pair", () => {

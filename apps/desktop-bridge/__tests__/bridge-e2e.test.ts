@@ -1,3 +1,4 @@
+import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
@@ -17,7 +18,7 @@ import {
   type RunePage,
 } from "@riftlink/shared";
 import { createRelayServer, type RelayServerInstance } from "@riftlink/relay";
-import { DesktopBridge } from "../src/bridge-core.js";
+import { DesktopBridge, detectLanIpv4Addresses } from "../src/bridge-core.js";
 import type { BridgeStatusSummary } from "../src/dashboard-ui.js";
 
 class SimulatedMobileClient {
@@ -297,14 +298,13 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
     const mockLcu = bridge.getMockLcu()!;
     expect(mockLcu).not.toBeNull();
 
-    // 1. Verify Universal Pairing URL & #key= hash extraction
+    // 1. Verify compact Universal Pairing URL & #k= hash extraction
     const pairingUrl = bridge.getPairingUrl();
-    expect(pairingUrl).toContain("#key=");
+    expect(pairingUrl).toContain("#k=");
     const parsedPairing = parsePairingInput(pairingUrl);
     expect(parsedPairing.roomId).toBe(bridge.getStatus().roomId);
     expect(parsedPairing.pairingCode).toBe(bridge.getStatus().pairingCode);
     expect(parsedPairing.relayUrl).toBe(relay!.wsUrl);
-    expect(parsedPairing.bridgeName).toBe("QA-BattleStation");
     expect(parsedPairing.lanUrls.length).toBeGreaterThan(0);
 
     // 2. Connect simulated E2EE Mobile over Cloud Relay
@@ -674,7 +674,14 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
     expect(htmlRes.headers.get("content-type")).toContain("text/html");
     const html = await htmlRes.text();
     expect(html).toContain("QA-BattleStation");
-    expect(html).toContain(initialStatus.pairingCode);
+    expect(html).toContain("Copy Pairing Link");
+    expect(html).toContain("End-to-end encrypted &amp; private");
+    expect(html).toContain("Auto-Accept Matches");
+    expect(html).toContain("Advanced Options");
+    // Consumer-friendly UI must not leak raw technical jargon
+    expect(html).not.toContain("Hop 1");
+    expect(html).not.toContain("PowerShell");
+    expect(html).not.toContain("WMIC");
 
     // GET /api/status
     const statusRes = await fetch(`${dashboardUrl}/api/status`);
@@ -686,12 +693,17 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
     expect(statusJson.pairedDevices).toHaveLength(1);
     expect(statusJson.pairedDevices[0].deviceName).toBe("iPad Mini");
 
-    // GET /api/qr.svg
+    // GET /api/qr.svg — high-contrast #000000 on #FFFFFF with quiet zone margin=4 and width=360
     const qrRes = await fetch(`${dashboardUrl}/api/qr.svg`);
     expect(qrRes.status).toBe(200);
     expect(qrRes.headers.get("content-type")).toContain("image/svg+xml");
     const svg = await qrRes.text();
     expect(svg).toContain("<svg");
+    expect(svg.toLowerCase()).toContain("#ffffff");
+    expect(svg.toLowerCase()).toContain("#000000");
+    expect(svg).toContain('width="360"');
+    // Quiet zone margin=4 means paths start at coordinate >= 4 (not 2)
+    expect(svg).toMatch(/M4\s/);
 
     // POST /api/rotate-session -> revokes paired devices, sends auth.revoked, rotates room/code/key
     const revokedPromise = lanMobile.waitForMessage((m) => m.kind === "auth.revoked");
@@ -718,5 +730,95 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
     await vi.waitFor(() => {
       expect(bridge.getStatus().relayConnected).toBe(true);
     });
+  });
+
+  it("automatically pushes state.snapshot to an already-connected mobile peer when LCU connects AFTER pairing", async () => {
+    bridge = new DesktopBridge({
+      bridgeName: "LateLcuBridge",
+      lanPort: 0,
+      mockLcu: false,
+      disableConfigPersistence: true,
+      enableTunnel: false,
+      customLockfilePath: "/nonexistent/riftlink-no-lockfile",
+    });
+    await bridge.start();
+
+    // Compact pairing URL without relay is ultra-short (< 135 chars)
+    const compactUrl = bridge.getPairingUrl();
+    expect(compactUrl).toContain("#k=");
+    expect(compactUrl.length).toBeLessThan(135);
+    expect(bridge.getLanWsUrls()).toHaveLength(1);
+
+    // Mobile connects & authenticates BEFORE League Client is running
+    const lanMobile = await SimulatedMobileClient.connectViaLan(
+      `ws://127.0.0.1:${bridge.getLanPort()}/ws`,
+      bridge.getSessionCredentials().secretKeyBase64Url
+    );
+    openMobiles.push(lanMobile);
+
+    const auth = await lanMobile.authenticate("mobile-early-1", "Galaxy S25");
+    expect(auth.snapshot.lcuConnected).toBe(false);
+    expect(auth.snapshot.summoner).toBeNull();
+
+    // Listen for automatic state.snapshot push (without phone issuing sync.fullState!)
+    const snapshotPushPromise = lanMobile.waitForMessage(
+      (m) => m.kind === "state.snapshot" && m.snapshot.lcuConnected === true
+    );
+
+    // Now League (Mock LCU) starts and connects AFTER the phone is already paired!
+    await bridge.toggleMockLcu(true);
+
+    const pushedMsg = await snapshotPushPromise;
+    expect(pushedMsg.kind).toBe("state.snapshot");
+    if (pushedMsg.kind === "state.snapshot") {
+      expect(pushedMsg.snapshot.lcuConnected).toBe(true);
+      expect(pushedMsg.snapshot.summoner?.gameName).toBe("HextechPilot");
+      expect(pushedMsg.snapshot.ranked?.highestRankedEntry?.tier).toBe("DIAMOND");
+      expect(pushedMsg.snapshot.matchHistory.length).toBeGreaterThan(0);
+      expect(pushedMsg.snapshot.queues.length).toBeGreaterThan(0);
+      expect(pushedMsg.snapshot.friends.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("filters out VirtualBox and WSL/Hyper-V virtual interfaces when a real LAN IP exists", () => {
+    const spy = vi.spyOn(os, "networkInterfaces").mockReturnValue({
+      "vEthernet (WSL)": [
+        {
+          address: "172.24.16.1",
+          netmask: "255.255.240.0",
+          family: "IPv4",
+          mac: "00:15:5d:00:00:01",
+          internal: false,
+          cidr: "172.24.16.1/20",
+        },
+      ],
+      "VirtualBox Host-Only Network": [
+        {
+          address: "192.168.56.1",
+          netmask: "255.255.255.0",
+          family: "IPv4",
+          mac: "0a:00:27:00:00:00",
+          internal: false,
+          cidr: "192.168.56.1/24",
+        },
+      ],
+      "Wi-Fi": [
+        {
+          address: "192.168.1.42",
+          netmask: "255.255.255.0",
+          family: "IPv4",
+          mac: "aa:bb:cc:dd:ee:ff",
+          internal: false,
+          cidr: "192.168.1.42/24",
+        },
+      ],
+    });
+
+    try {
+      const ips = detectLanIpv4Addresses();
+      expect(ips).toEqual(["192.168.1.42"]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

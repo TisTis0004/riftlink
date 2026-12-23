@@ -310,10 +310,12 @@ describe("@riftlink/shared cdn-resolver", () => {
       expect(challenger.fallback).toBe(RANK_FALLBACK_SVGS.CHALLENGER);
 
       const unknown = getRankEmblemUrl("PLASTIC_TIER");
-      expect(unknown.primary).toBe(
-        `${CDRAGON_BASE}/plugins/rcp-fe-lol-static-assets/global/default/images/ranked-emblem/emblem-unranked.png`
-      );
+      expect(unknown.primary).toBe(RANK_FALLBACK_SVGS.UNRANKED);
       expect(unknown.fallback).toBe(RANK_FALLBACK_SVGS.UNRANKED);
+
+      const empty = getRankEmblemUrl(undefined);
+      expect(empty.primary).toBe(RANK_FALLBACK_SVGS.UNRANKED);
+      expect(empty.fallback).toBe(RANK_FALLBACK_SVGS.UNRANKED);
     });
 
     it("getItemIconUrl resolves valid item IDs and returns empty slot SVG for 0 / negative", () => {

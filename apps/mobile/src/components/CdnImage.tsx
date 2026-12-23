@@ -1,6 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
-  Animated,
   Image,
   Platform,
   StyleSheet,
@@ -23,6 +22,37 @@ export interface CdnImageProps {
   style?: StyleProp<ViewStyle | ImageStyle>;
   testID?: string;
 }
+
+const SHIMMER_STYLE_ID = "riftlink-cdn-shimmer-css";
+
+function ensureShimmerKeyframes(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById(SHIMMER_STYLE_ID)) return;
+  const styleEl = document.createElement("style");
+  styleEl.id = SHIMMER_STYLE_ID;
+  styleEl.textContent = `
+@keyframes riftlinkCdnPulse {
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 0.78; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-rift-skeleton="1"] {
+    animation: none !important;
+  }
+}
+`;
+  document.head.appendChild(styleEl);
+}
+
+const WEB_SHIMMER_STYLE: ViewStyle | undefined =
+  Platform.OS === "web"
+    ? ({
+        animationName: "riftlinkCdnPulse",
+        animationDuration: "1.4s",
+        animationTimingFunction: "ease-in-out",
+        animationIterationCount: "infinite",
+      } as unknown as ViewStyle)
+    : undefined;
 
 function buildUrlChain(source: ResolvedAssetUrl | string): string[] {
   if (typeof source === "string") {
@@ -53,11 +83,12 @@ export const CdnImage: React.FC<CdnImageProps> = ({
   style,
   testID,
 }) => {
-  const candidates = useMemo(() => buildUrlChain(source), [
+  const sourceKey =
     typeof source === "string"
       ? source
-      : `${source.primary}|${source.secondary ?? ""}|${source.fallback}`,
-  ]);
+      : `${source.primary}|${source.secondary ?? ""}|${source.fallback}`;
+
+  const candidates = useMemo(() => buildUrlChain(source), [sourceKey]);
 
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [loaded, setLoaded] = useState(() => {
@@ -65,36 +96,15 @@ export const CdnImage: React.FC<CdnImageProps> = ({
     return first.startsWith("data:") || candidates.length === 0;
   });
 
-  const shimmerOpacity = useRef(new Animated.Value(0.45)).current;
+  useEffect(() => {
+    ensureShimmerKeyframes();
+  }, []);
 
   useEffect(() => {
     setCandidateIndex(0);
     const first = candidates[0] ?? "";
     setLoaded(first.startsWith("data:") || candidates.length === 0);
   }, [candidates]);
-
-  useEffect(() => {
-    if (loaded) return;
-
-    const anim = Animated.loop(
-      Animated.sequence([
-        Animated.timing(shimmerOpacity, {
-          toValue: 0.85,
-          duration: 650,
-          useNativeDriver: Platform.OS !== "web",
-        }),
-        Animated.timing(shimmerOpacity, {
-          toValue: 0.35,
-          duration: 650,
-          useNativeDriver: Platform.OS !== "web",
-        }),
-      ])
-    );
-    anim.start();
-    return () => {
-      anim.stop();
-    };
-  }, [loaded, shimmerOpacity]);
 
   const currentUrl =
     candidates[Math.min(candidateIndex, Math.max(0, candidates.length - 1))] ??
@@ -153,15 +163,13 @@ export const CdnImage: React.FC<CdnImageProps> = ({
       ) : null}
 
       {!loaded ? (
-        <Animated.View
+        <View
           pointerEvents="none"
           testID={testID ? `${testID}-skeleton` : undefined}
           style={[
             styles.skeleton,
-            {
-              borderRadius,
-              opacity: shimmerOpacity,
-            },
+            { borderRadius },
+            WEB_SHIMMER_STYLE,
           ]}
         />
       ) : null}

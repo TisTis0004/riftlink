@@ -231,6 +231,11 @@ describe("DesktopBridge localhost-only dashboard HTTP security", () => {
         path: "/api/tunnel",
         body: JSON.stringify({ enabled: false }),
       },
+      {
+        method: "POST",
+        path: "/api/settings/desktop-integration",
+        body: JSON.stringify({ firstRunCompleted: true }),
+      },
     ];
 
     for (const headers of untrustedHeaderSets) {
@@ -276,8 +281,10 @@ describe("DesktopBridge localhost-only dashboard HTTP security", () => {
       headers: { host: localHost },
     });
     expect(rootRes.status).toBe(200);
-    expect(rootRes.body).toContain("Remote Access (Cloudflare Tunnel)");
-    expect(rootRes.body).toContain("Install on Your Phone");
+    expect(rootRes.body).toContain("Mobile Data Access");
+    expect(rootRes.body).toContain("Copy Pairing Link");
+    expect(rootRes.body).toContain("Advanced Options");
+    expect(rootRes.body).toContain("End-to-end encrypted &amp; private");
 
     const statusRes = await sendRawHttpRequest({
       port,

@@ -358,7 +358,9 @@ describe("DesktopBridge + CloudflareTunnelManager integration", () => {
     expect(payload.lanUrls[1]).toMatch(/^ws:\/\/.+:\d+\/ws$/);
 
     const pairingUrl = bridge.getPairingUrl();
-    expect(pairingUrl.startsWith(`${PUBLISHED_PWA_URL}/pair?`)).toBe(true);
+    expect(pairingUrl.startsWith(`${PUBLISHED_PWA_URL}/?`)).toBe(true);
+    expect(pairingUrl).toContain("#k=");
+    expect(pairingUrl.length).toBeLessThan(135);
     const parsed = parsePairingInput(pairingUrl);
     expect(parsed.lanUrls[0]).toBe("wss://arcane-bridge-88.trycloudflare.com/ws");
     expect(bridge.getStatus().tunnel).toMatchObject({

@@ -37,6 +37,7 @@ declare module "ws" {
 
   export namespace WebSocket {
     export type RawData = Buffer | ArrayBuffer | Buffer[];
+    export type ClientOptions = Record<string, unknown>;
   }
 
   export class WebSocketServer extends EventEmitter {

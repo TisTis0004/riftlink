@@ -244,12 +244,21 @@ export function extractInitialPairingUrlFromWindow(): string | null {
     const hasKeyHash =
       hash.includes("#key=") ||
       hash.includes("&key=") ||
-      href.includes("#key=");
+      href.includes("#key=") ||
+      hash.includes("#k=") ||
+      hash.includes("&k=") ||
+      href.includes("#k=");
     const hasPairingParams =
       search.includes("?room=") ||
       search.includes("&room=") ||
       search.includes("?code=") ||
-      search.includes("&code=");
+      search.includes("&code=") ||
+      search.includes("?t=") ||
+      search.includes("&t=") ||
+      search.includes("?l=") ||
+      search.includes("&l=") ||
+      search.includes("?c=") ||
+      search.includes("&c=");
 
     if (!hasKeyHash && !hasPairingParams) {
       return null;

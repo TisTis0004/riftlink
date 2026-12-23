@@ -19,6 +19,7 @@ import {
 import {
   renderDashboardHtml,
   type BridgeStatusSummary,
+  type DesktopIntegrationSettings,
   type PairedDeviceSummary,
 } from "./dashboard-ui.js";
 import {
@@ -30,10 +31,22 @@ import {
   type TunnelReadyEvent,
   type TunnelStatus,
 } from "./tunnel.js";
+import {
+  WINDOWS_RUN_REGISTRY_KEY,
+  WINDOWS_RUN_VALUE_NAME,
+  setWindowsStartupRegistry,
+  startWindowsSystemTray,
+  type SetWindowsStartupOptions,
+  type SetWindowsStartupResult,
+  type WindowsSystemTrayHandle,
+  type WindowsSystemTrayOptions,
+} from "./windows-integration.js";
 
 export {
   CloudflareTunnelManager,
   DesktopBridge,
+  WINDOWS_RUN_REGISTRY_KEY,
+  WINDOWS_RUN_VALUE_NAME,
   cloudflaredDownloadUrl,
   detectLanIpv4Addresses,
   isTrustedLocalRequest,
@@ -42,15 +55,22 @@ export {
   resolveDefaultConfigPath,
   saveBridgeConfig,
   renderDashboardHtml,
+  setWindowsStartupRegistry,
+  startWindowsSystemTray,
   toWssUrl,
   type BridgeConfig,
   type BridgeStatusSummary,
   type DesktopBridgeOptions,
+  type DesktopIntegrationSettings,
   type PairedDeviceRecord,
   type PairedDeviceSummary,
+  type SetWindowsStartupOptions,
+  type SetWindowsStartupResult,
   type TunnelOptions,
   type TunnelReadyEvent,
   type TunnelStatus,
+  type WindowsSystemTrayHandle,
+  type WindowsSystemTrayOptions,
 };
 
 export interface CliArgs {
@@ -64,6 +84,7 @@ export interface CliArgs {
   autoAccept?: boolean;
   headless: boolean;
   noOpen: boolean;
+  minimized: boolean;
   noTunnel: boolean;
   selfTest: boolean;
   withLocalRelay: boolean;
@@ -76,6 +97,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     port: 47820,
     headless: false,
     noOpen: false,
+    minimized: false,
     noTunnel: false,
     selfTest: false,
     withLocalRelay: false,
@@ -103,6 +125,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       parsed.headless = true;
     } else if (arg === "--no-open") {
       parsed.noOpen = true;
+    } else if (arg === "--minimized") {
+      parsed.minimized = true;
     } else if (arg === "--no-tunnel") {
       parsed.noTunnel = true;
     } else if (arg === "--self-test") {
@@ -163,6 +187,7 @@ Options:
   --with-local-relay     Start an embedded local Relay on port 8787 (serves mobile web if built)
   --auto-accept          Enable On-PC Auto-Accept on startup
   --no-tunnel            Disable automatic Cloudflare Quick Tunnel (LAN-only mode)
+  --minimized            Start quietly in the Windows system tray without opening browser on boot
   --headless             Do not auto-open browser dashboard
   --no-open              Alias for --headless (skip opening browser)
   --self-test            Run automated end-to-end self-test in mock mode and exit
@@ -390,6 +415,12 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     );
   });
 
+  if (!args.headless && !args.selfTest) {
+    bridge.on("autoActivate", (url: string) => {
+      openBrowserUrl(url);
+    });
+  }
+
   await bridge.start();
 
   const status = bridge.getStatus();
@@ -440,16 +471,14 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     await printTunnelReadyUpdate(evt);
   }
 
-  if (!args.headless && !args.noOpen) {
-    openBrowserUrl(status.dashboardUrl);
-  }
-
   let shuttingDown = false;
+  let tray: WindowsSystemTrayHandle | null = null;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`\n[RiftLink] Received ${signal}, shutting down cleanly...`);
     try {
+      tray?.stop();
       await bridge.stop();
       if (localRelay) {
         await localRelay.close();
@@ -458,6 +487,19 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       process.exit(0);
     }
   };
+
+  if (process.platform === "win32" && !args.selfTest) {
+    tray = startWindowsSystemTray({
+      dashboardUrl: status.dashboardUrl,
+      onQuit: () => {
+        void shutdown("TRAY_QUIT");
+      },
+    });
+  }
+
+  if (!args.headless && !args.noOpen && !args.minimized) {
+    openBrowserUrl(status.dashboardUrl);
+  }
 
   process.on("SIGINT", () => {
     void shutdown("SIGINT");

@@ -11,13 +11,9 @@ import {
   Award,
   BarChart3,
   Clock,
-  Crosshair,
-  Eye,
-  Flame,
   RefreshCw,
   Shield,
   Swords,
-  Trophy,
 } from "lucide-react";
 import type {
   GameQueue,
@@ -33,17 +29,20 @@ import { CdnImage } from "../components/CdnImage";
 import { BottomSheet } from "../components/BottomSheet";
 
 const TINT = {
-  bgSlot: "#050E1B",
+  cardGlass: "rgba(9, 20, 40, 0.84)",
+  elevatedGlass: "rgba(15, 31, 56, 0.78)",
+  bgSlot: "rgba(5, 14, 27, 0.9)",
   goldSoft: "rgba(200, 170, 110, 0.14)",
+  greenSoft: "rgba(34, 197, 94, 0.14)",
   blueTeam: "#3B82F6",
   blueTeamSoft: "rgba(59, 130, 246, 0.14)",
   crimsonSoft: "rgba(232, 64, 87, 0.14)",
 } as const;
 
 const FALLBACK_QUEUE_NAMES: Record<number, string> = {
-  400: "Normal Draft",
+  400: "Draft Pick",
   420: "Ranked Solo/Duo",
-  430: "Normal Blind",
+  430: "Blind Pick",
   440: "Ranked Flex",
   450: "ARAM",
   490: "Quickplay",
@@ -58,8 +57,12 @@ const FALLBACK_QUEUE_NAMES: Record<number, string> = {
 
 const APEX_TIERS = new Set(["MASTER", "GRANDMASTER", "CHALLENGER", "UNRANKED"]);
 
-function resolveQueueName(queueId: number, queues: GameQueue[], gameMode?: string): string {
-  const fromCatalog = queues.find((q) => q.id === queueId);
+function resolveQueueName(
+  queueId: number,
+  queues: GameQueue[],
+  gameMode?: string
+): string {
+  const fromCatalog = (queues ?? []).find((q) => q?.id === queueId);
   if (fromCatalog) {
     return fromCatalog.shortName || fromCatalog.name;
   }
@@ -69,34 +72,35 @@ function resolveQueueName(queueId: number, queues: GameQueue[], gameMode?: strin
   return gameMode || `Queue ${queueId}`;
 }
 
-function formatDuration(seconds: number): string {
-  const safe = Math.max(0, Math.floor(seconds || 0));
+function formatDuration(seconds?: number): string {
+  const safe = Math.max(0, Math.floor(Number(seconds) || 0));
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}m ${secs.toString().padStart(2, "0")}s`;
 }
 
-function formatRelativeTime(timestampMs: number): string {
-  if (!timestampMs || !Number.isFinite(timestampMs)) return "";
+function formatRelativeTime(timestampMs?: number | null): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return "just now";
   const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
-  if (diffSec < 60) return "Just now";
+  if (diffSec < 60) return "just now";
   const mins = Math.floor(diffSec / 60);
   if (mins < 60) return `${mins}m ago`;
   const hours = Math.floor(mins / 60);
   if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
-  if (days === 1) return "Yesterday";
+  if (days === 1) return "yesterday";
   if (days < 30) return `${days}d ago`;
   const months = Math.floor(days / 30);
   return `${months}mo ago`;
 }
 
-function formatDamage(dmg: number): string {
-  if (!Number.isFinite(dmg) || dmg <= 0) return "0";
-  if (dmg >= 1000) {
-    return `${(dmg / 1000).toFixed(1)}k`;
+function formatDamage(dmg?: number): string {
+  const value = Number(dmg) || 0;
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  if (value >= 1000) {
+    return `${(value / 1000).toFixed(1)}k`;
   }
-  return String(Math.round(dmg));
+  return String(Math.round(value));
 }
 
 function computeKdaRatio(kills: number, deaths: number, assists: number): number {
@@ -133,60 +137,69 @@ function resolveParticipantName(
   participant: MatchParticipant,
   game: MatchHistoryGame
 ): string {
-  if (participant.gameName) {
+  if (participant?.gameName) {
     return participant.tagLine
       ? `${participant.gameName} #${participant.tagLine}`
       : participant.gameName;
   }
-  if (participant.summonerName) {
+  if (participant?.summonerName) {
     return participant.summonerName;
   }
-  const identity = game.participantIdentities?.find(
-    (id) => id.participantId === participant.participantId
+  const identity = (game?.participantIdentities ?? []).find(
+    (id) => id?.participantId === participant?.participantId
   );
-  if (identity?.player.gameName) {
+  if (identity?.player?.gameName) {
     return identity.player.tagLine
       ? `${identity.player.gameName} #${identity.player.tagLine}`
       : identity.player.gameName;
   }
-  return identity?.player.summonerName || `Player ${participant.participantId}`;
+  return (
+    identity?.player?.summonerName ||
+    `Player ${participant?.participantId ?? ""}`.trim()
+  );
 }
 
 function findLocalParticipant(
   game: MatchHistoryGame,
   summoner: SummonerProfile | null
 ): MatchParticipant | null {
-  if (!game.participants || game.participants.length === 0) return null;
-  if (!summoner) return game.participants[0];
+  const participants = game?.participants ?? [];
+  if (participants.length === 0) return null;
+  if (!summoner) return participants[0] ?? null;
 
-  const byDirectPuuid = game.participants.find(
-    (p) => p.puuid && p.puuid === summoner.puuid
-  );
-  if (byDirectPuuid) return byDirectPuuid;
+  const puuid = summoner.puuid || "";
+  const gameNameLower = (summoner.gameName || "").toLowerCase();
+  const displayNameLower = (summoner.displayName || "").toLowerCase();
 
-  if (game.participantIdentities && game.participantIdentities.length > 0) {
-    const matchedIdentity = game.participantIdentities.find(
+  if (puuid) {
+    const byDirectPuuid = participants.find((p) => p?.puuid === puuid);
+    if (byDirectPuuid) return byDirectPuuid;
+  }
+
+  const identities = game?.participantIdentities ?? [];
+  if (identities.length > 0) {
+    const matchedIdentity = identities.find(
       (id) =>
-        (id.player.puuid && id.player.puuid === summoner.puuid) ||
-        (id.player.summonerId && id.player.summonerId === summoner.summonerId) ||
-        (id.player.gameName &&
-          id.player.gameName.toLowerCase() === summoner.gameName.toLowerCase())
+        (puuid && id?.player?.puuid === puuid) ||
+        (summoner.summonerId && id?.player?.summonerId === summoner.summonerId) ||
+        (gameNameLower &&
+          (id?.player?.gameName || "").toLowerCase() === gameNameLower)
     );
     if (matchedIdentity) {
-      const found = game.participants.find(
-        (p) => p.participantId === matchedIdentity.participantId
+      const found = participants.find(
+        (p) => p?.participantId === matchedIdentity.participantId
       );
       if (found) return found;
     }
   }
 
-  const byName = game.participants.find(
+  const byName = participants.find(
     (p) =>
-      (p.gameName && p.gameName.toLowerCase() === summoner.gameName.toLowerCase()) ||
-      (p.summonerName &&
-        p.summonerName.toLowerCase() === summoner.displayName.toLowerCase())
+      (gameNameLower && (p?.gameName || "").toLowerCase() === gameNameLower) ||
+      (displayNameLower &&
+        (p?.summonerName || "").toLowerCase() === displayNameLower)
   );
-  return byName ?? game.participants[0];
+  return byName ?? participants[0] ?? null;
 }
 
 function isLocalParticipant(
@@ -194,14 +207,19 @@ function isLocalParticipant(
   game: MatchHistoryGame,
   summoner: SummonerProfile | null
 ): boolean {
-  if (!summoner) return false;
-  if (participant.puuid && participant.puuid === summoner.puuid) return true;
-  const identity = game.participantIdentities?.find(
-    (id) => id.participantId === participant.participantId
+  if (!summoner || !participant) return false;
+  if (participant.puuid && summoner.puuid && participant.puuid === summoner.puuid) {
+    return true;
+  }
+  const identity = (game?.participantIdentities ?? []).find(
+    (id) => id?.participantId === participant.participantId
   );
-  if (identity?.player.puuid && identity.player.puuid === summoner.puuid) return true;
+  if (identity?.player?.puuid && identity.player.puuid === summoner.puuid) {
+    return true;
+  }
   if (
-    identity?.player.summonerId &&
+    identity?.player?.summonerId &&
+    summoner.summonerId &&
     identity.player.summonerId === summoner.summonerId
   ) {
     return true;
@@ -222,7 +240,7 @@ function getRankedEntry(
 ): RankedQueueEntry {
   const fromMap = ranked?.queueMap?.[queueKey];
   if (fromMap) return fromMap;
-  const fromList = ranked?.queues?.find((q) => q.queueType === queueKey);
+  const fromList = ranked?.queues?.find((q) => q?.queueType === queueKey);
   if (fromList) return fromList;
   return {
     queueType: queueKey,
@@ -252,9 +270,6 @@ interface AnalyticsSummary {
   avgKills: number;
   avgDeaths: number;
   avgAssists: number;
-  avgCsPerMin: number;
-  avgDamage: number;
-  avgVision: number;
   topChampions: TopChampionSummary[];
 }
 
@@ -263,6 +278,8 @@ export function ProfileScreen(): React.JSX.Element {
   const ranked = useRiftStore((s) => s.ranked);
   const matchHistory = useRiftStore((s) => s.matchHistory);
   const queues = useRiftStore((s) => s.queues);
+  const lcuConnected = useRiftStore((s) => s.lcuConnected);
+  const lastSyncedAt = useRiftStore((s) => s.lastSyncedAt);
   const selectedMatchDetail = useRiftStore((s) => s.selectedMatchDetail);
   const loadingMatchDetail = useRiftStore((s) => s.loadingMatchDetail);
   const resyncFullState = useRiftStore((s) => s.resyncFullState);
@@ -275,7 +292,7 @@ export function ProfileScreen(): React.JSX.Element {
   const [activeGameId, setActiveGameId] = useState<number | null>(null);
 
   const recentGames = useMemo(
-    () => (matchHistory ?? []).slice(0, 20),
+    () => (Array.isArray(matchHistory) ? matchHistory : []).slice(0, 20),
     [matchHistory]
   );
 
@@ -295,44 +312,44 @@ export function ProfileScreen(): React.JSX.Element {
     let kills = 0;
     let deaths = 0;
     let assists = 0;
-    let totalCsPerMin = 0;
-    let totalDamage = 0;
-    let totalVision = 0;
 
     for (const game of recentGames) {
       const me = findLocalParticipant(game, summoner);
       if (!me) continue;
 
-      totalGames++;
-      if (me.stats.win) wins++;
-      kills += me.stats.kills;
-      deaths += me.stats.deaths;
-      assists += me.stats.assists;
-      const cs =
-        (me.stats.totalMinionsKilled || 0) + (me.stats.neutralMinionsKilled || 0);
-      const mins = Math.max(1, (game.gameDuration || 60) / 60);
-      totalCsPerMin += cs / mins;
-      totalDamage += me.stats.totalDamageDealtToChampions || 0;
-      totalVision += me.stats.visionScore || 0;
+      const stats = me.stats;
+      const k = stats?.kills ?? 0;
+      const d = stats?.deaths ?? 0;
+      const a = stats?.assists ?? 0;
+      const won = Boolean(stats?.win);
+      const champId = me.championId ?? 0;
 
-      const existing = champBuckets.get(me.championId);
-      if (existing) {
-        existing.games += 1;
-        existing.wins += me.stats.win ? 1 : 0;
-        existing.kills += me.stats.kills;
-        existing.deaths += me.stats.deaths;
-        existing.assists += me.stats.assists;
-        existing.winrate = Math.round((existing.wins / existing.games) * 100);
-      } else {
-        champBuckets.set(me.championId, {
-          championId: me.championId,
-          games: 1,
-          wins: me.stats.win ? 1 : 0,
-          kills: me.stats.kills,
-          deaths: me.stats.deaths,
-          assists: me.stats.assists,
-          winrate: me.stats.win ? 100 : 0,
-        });
+      totalGames++;
+      if (won) wins++;
+      kills += k;
+      deaths += d;
+      assists += a;
+
+      if (champId > 0) {
+        const existing = champBuckets.get(champId);
+        if (existing) {
+          existing.games += 1;
+          existing.wins += won ? 1 : 0;
+          existing.kills += k;
+          existing.deaths += d;
+          existing.assists += a;
+          existing.winrate = Math.round((existing.wins / existing.games) * 100);
+        } else {
+          champBuckets.set(champId, {
+            championId: champId,
+            games: 1,
+            wins: won ? 1 : 0,
+            kills: k,
+            deaths: d,
+            assists: a,
+            winrate: won ? 100 : 0,
+          });
+        }
       }
     }
 
@@ -356,9 +373,6 @@ export function ProfileScreen(): React.JSX.Element {
       avgKills: kills / divisor,
       avgDeaths: deaths / divisor,
       avgAssists: assists / divisor,
-      avgCsPerMin: totalCsPerMin / divisor,
-      avgDamage: totalDamage / divisor,
-      avgVision: totalVision / divisor,
       topChampions,
     };
   }, [recentGames, summoner]);
@@ -393,16 +407,19 @@ export function ProfileScreen(): React.JSX.Element {
     return recentGames.find((g) => g.gameId === activeGameId) ?? null;
   }, [activeGameId, recentGames, selectedMatchDetail]);
 
-  const renderItemSlots = (stats: MatchParticipant["stats"], slotSize: number) => {
+  const renderItemSlots = (
+    stats: Partial<MatchParticipant["stats"]> | undefined,
+    slotSize: number
+  ) => {
     const mainItems = [
-      stats.item0,
-      stats.item1,
-      stats.item2,
-      stats.item3,
-      stats.item4,
-      stats.item5,
+      stats?.item0 ?? 0,
+      stats?.item1 ?? 0,
+      stats?.item2 ?? 0,
+      stats?.item3 ?? 0,
+      stats?.item4 ?? 0,
+      stats?.item5 ?? 0,
     ];
-    const trinket = stats.item6;
+    const trinket = stats?.item6 ?? 0;
 
     return (
       <View style={styles.itemsRow}>
@@ -449,23 +466,27 @@ export function ProfileScreen(): React.JSX.Element {
   };
 
   const renderRankedCard = (title: string, entry: RankedQueueEntry) => {
-    const total = entry.wins + entry.losses;
-    const winrate = total > 0 ? Math.round((entry.wins / total) * 100) : 0;
+    const wins = entry?.wins ?? 0;
+    const losses = entry?.losses ?? 0;
+    const lp = entry?.leaguePoints ?? 0;
+    const total = wins + losses;
+    const winrate = total > 0 ? Math.round((wins / total) * 100) : 0;
     const wrColor = getWinrateColor(winrate, total);
-    const tierUpper = entry.tier.toUpperCase();
+    const tierUpper = (entry?.tier || "UNRANKED").toUpperCase();
+    const division = entry?.division || "";
     const showDivision =
       !APEX_TIERS.has(tierUpper) &&
-      entry.division &&
-      entry.division.toUpperCase() !== "NA";
-    const rankLabel = showDivision ? `${tierUpper} ${entry.division}` : tierUpper;
+      division.length > 0 &&
+      division.toUpperCase() !== "NA";
+    const rankLabel = showDivision ? `${tierUpper} ${division}` : tierUpper;
 
     return (
-      <View style={styles.rankedCard} key={entry.queueType}>
+      <View style={styles.rankedCard} key={entry?.queueType || title}>
         <Text style={styles.rankedQueueTitle}>{title}</Text>
         <View style={styles.rankedBodyRow}>
           <CdnImage
-            source={service.getRankEmblemUrl(entry.tier)}
-            size={54}
+            source={service.getRankEmblemUrl(tierUpper)}
+            size={60}
             borderRadius={8}
             resizeMode="contain"
             alt={`${rankLabel} emblem`}
@@ -475,31 +496,26 @@ export function ProfileScreen(): React.JSX.Element {
               {rankLabel}
             </Text>
             <Text style={styles.rankedLpText}>
-              {tierUpper === "UNRANKED" ? "No Placements" : `${entry.leaguePoints} LP`}
+              {tierUpper === "UNRANKED" ? "Unplaced" : `${lp} LP`}
             </Text>
-            <Text style={styles.rankedRecordText}>
-              {entry.wins}W {entry.losses}L
+            <Text style={styles.rankedRecordText} numberOfLines={1}>
+              {wins}W {losses}L{" "}
+              <Text style={{ color: wrColor, fontWeight: "800" }}>
+                • {total > 0 ? `${winrate}%` : "—"}
+              </Text>
             </Text>
           </View>
         </View>
-        <View style={styles.wrBarSection}>
-          <View style={styles.wrLabelRow}>
-            <Text style={styles.wrCaption}>Winrate</Text>
-            <Text style={[styles.wrValue, { color: wrColor }]}>
-              {total > 0 ? `${winrate}%` : "—"}
-            </Text>
-          </View>
-          <View style={styles.barTrack}>
-            <View
-              style={[
-                styles.barFill,
-                {
-                  width: `${Math.min(100, Math.max(0, winrate))}%`,
-                  backgroundColor: wrColor,
-                },
-              ]}
-            />
-          </View>
+        <View style={styles.barTrack}>
+          <View
+            style={[
+              styles.barFill,
+              {
+                width: `${Math.min(100, Math.max(0, winrate))}%`,
+                backgroundColor: wrColor,
+              },
+            ]}
+          />
         </View>
       </View>
     );
@@ -512,10 +528,10 @@ export function ProfileScreen(): React.JSX.Element {
     maxDamage: number
   ) => {
     const isBlue = teamId === 100;
-    const teamWon = participants[0]?.stats.win ?? false;
-    const totalKills = participants.reduce((acc, p) => acc + p.stats.kills, 0);
-    const totalDeaths = participants.reduce((acc, p) => acc + p.stats.deaths, 0);
-    const totalAssists = participants.reduce((acc, p) => acc + p.stats.assists, 0);
+    const teamWon = Boolean(participants[0]?.stats?.win);
+    const totalKills = participants.reduce((acc, p) => acc + (p?.stats?.kills ?? 0), 0);
+    const totalDeaths = participants.reduce((acc, p) => acc + (p?.stats?.deaths ?? 0), 0);
+    const totalAssists = participants.reduce((acc, p) => acc + (p?.stats?.assists ?? 0), 0);
 
     return (
       <View style={styles.breakdownTeamBlock} key={`team-${teamId}`}>
@@ -548,16 +564,19 @@ export function ProfileScreen(): React.JSX.Element {
 
         {participants.map((p) => {
           const isMe = isLocalParticipant(p, game, summoner);
+          const kills = p?.stats?.kills ?? 0;
+          const deaths = p?.stats?.deaths ?? 0;
+          const assists = p?.stats?.assists ?? 0;
           const cs =
-            (p.stats.totalMinionsKilled || 0) + (p.stats.neutralMinionsKilled || 0);
+            (p?.stats?.totalMinionsKilled ?? 0) +
+            (p?.stats?.neutralMinionsKilled ?? 0);
+          const dmg = p?.stats?.totalDamageDealtToChampions ?? 0;
+          const gold = p?.stats?.goldEarned ?? 0;
           const dmgRatio =
             maxDamage > 0
-              ? Math.min(
-                  100,
-                  Math.round((p.stats.totalDamageDealtToChampions / maxDamage) * 100)
-                )
+              ? Math.min(100, Math.round((dmg / maxDamage) * 100))
               : 0;
-          const kdaColor = getKdaColor(p.stats.kills, p.stats.deaths, p.stats.assists);
+          const kdaColor = getKdaColor(kills, deaths, assists);
 
           return (
             <View
@@ -570,37 +589,39 @@ export function ProfileScreen(): React.JSX.Element {
               <View style={styles.breakdownTopLine}>
                 <View style={styles.champWrapSmall}>
                   <CdnImage
-                    source={service.getChampionIconUrl(p.championId)}
+                    source={service.getChampionIconUrl(p.championId ?? 0)}
                     size={38}
                     borderRadius={7}
-                    alt={service.getChampion(p.championId)?.name ?? "Champion"}
+                    alt={service.getChampion(p.championId ?? 0)?.name ?? "Champion"}
                   />
                   <View style={styles.champLevelPillSmall}>
-                    <Text style={styles.champLevelTextSmall}>{p.stats.champLevel}</Text>
+                    <Text style={styles.champLevelTextSmall}>
+                      {p?.stats?.champLevel ?? 1}
+                    </Text>
                   </View>
                 </View>
 
                 <View style={styles.spellRuneMiniCol}>
                   <View style={styles.miniIconPair}>
                     <CdnImage
-                      source={service.getSummonerSpellIconUrl(p.spell1Id)}
+                      source={service.getSummonerSpellIconUrl(p.spell1Id ?? 4)}
                       size={17}
                       borderRadius={3}
                     />
                     <CdnImage
-                      source={service.getRuneIconUrl(p.stats.perk0)}
+                      source={service.getRuneIconUrl(p?.stats?.perk0 ?? 8000)}
                       size={17}
                       borderRadius={9}
                     />
                   </View>
                   <View style={styles.miniIconPair}>
                     <CdnImage
-                      source={service.getSummonerSpellIconUrl(p.spell2Id)}
+                      source={service.getSummonerSpellIconUrl(p.spell2Id ?? 14)}
                       size={17}
                       borderRadius={3}
                     />
                     <CdnImage
-                      source={service.getRuneIconUrl(p.stats.perkSubStyle)}
+                      source={service.getRuneIconUrl(p?.stats?.perkSubStyle ?? 8100)}
                       size={17}
                       borderRadius={9}
                     />
@@ -619,25 +640,25 @@ export function ProfileScreen(): React.JSX.Element {
                     {isMe ? " (You)" : ""}
                   </Text>
                   <Text style={styles.breakdownSubStats}>
-                    {cs} CS • {formatDamage(p.stats.totalDamageDealtToChampions)} DMG •{" "}
-                    {Math.round((p.stats.goldEarned || 0) / 100) / 10}k G
+                    {cs} CS • {formatDamage(dmg)} DMG •{" "}
+                    {(Math.round(gold / 100) / 10).toFixed(1)}k G
                   </Text>
                 </View>
 
                 <View style={styles.breakdownKdaCol}>
                   <Text style={styles.breakdownKdaNumbers}>
-                    {p.stats.kills}/
-                    <Text style={styles.deathsText}>{p.stats.deaths}</Text>/
-                    {p.stats.assists}
+                    {kills}/
+                    <Text style={styles.deathsText}>{deaths}</Text>/
+                    {assists}
                   </Text>
                   <Text style={[styles.breakdownKdaRatio, { color: kdaColor }]}>
-                    {formatKdaRatio(p.stats.kills, p.stats.deaths, p.stats.assists)}
+                    {formatKdaRatio(kills, deaths, assists)}
                   </Text>
                 </View>
               </View>
 
               <View style={styles.breakdownBottomLine}>
-                {renderItemSlots(p.stats, 22)}
+                {renderItemSlots(p?.stats, 22)}
                 <View style={styles.dmgBarWrap}>
                   <View style={styles.dmgBarTrack}>
                     <View
@@ -659,12 +680,10 @@ export function ProfileScreen(): React.JSX.Element {
     );
   };
 
-  const xpPercent = Math.min(
-    100,
-    Math.max(0, summoner?.percentCompleteForNextLevel ?? 0)
-  );
   const riotName = summoner?.gameName || summoner?.displayName || "Summoner";
   const riotTag = summoner?.tagLine ? `#${summoner.tagLine}` : "";
+  const summonerLevel = summoner?.summonerLevel ?? 1;
+  const profileIconId = summoner?.profileIconId ?? 29;
   const overallKdaColor = getKdaColor(
     analytics.avgKills,
     analytics.avgDeaths,
@@ -672,17 +691,14 @@ export function ProfileScreen(): React.JSX.Element {
   );
   const overallWrColor = getWinrateColor(analytics.winrate, analytics.totalGames);
 
-  const blueTeam = activeGame
-    ? activeGame.participants.filter((p) => p.teamId === 100)
-    : [];
-  const redTeam = activeGame
-    ? activeGame.participants.filter((p) => p.teamId === 200)
-    : [];
-  const maxMatchDamage = activeGame
+  const activeParticipants = activeGame?.participants ?? [];
+  const blueTeam = activeParticipants.filter((p) => p?.teamId === 100);
+  const redTeam = activeParticipants.filter((p) => p?.teamId === 200);
+  const maxMatchDamage = activeParticipants.length
     ? Math.max(
         1,
-        ...activeGame.participants.map(
-          (p) => p.stats.totalDamageDealtToChampions || 0
+        ...activeParticipants.map(
+          (p) => p?.stats?.totalDamageDealtToChampions ?? 0
         )
       )
     : 1;
@@ -693,23 +709,21 @@ export function ProfileScreen(): React.JSX.Element {
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
       >
-        {/* Summoner Header Card */}
+        {/* 1. Summoner Banner */}
         <View style={styles.summonerCard}>
           {summoner ? (
             <View style={styles.summonerTopRow}>
               <View style={styles.avatarContainer}>
                 <View style={styles.avatarRing}>
                   <CdnImage
-                    source={service.getProfileIconUrl(summoner.profileIconId)}
-                    size={68}
-                    borderRadius={34}
+                    source={service.getProfileIconUrl(profileIconId)}
+                    size={64}
+                    borderRadius={32}
                     alt={`${riotName} profile icon`}
                   />
                 </View>
                 <View style={styles.levelBadge}>
-                  <Text style={styles.levelBadgeText}>
-                    Lv. {summoner.summonerLevel}
-                  </Text>
+                  <Text style={styles.levelBadgeText}>{summonerLevel}</Text>
                 </View>
               </View>
 
@@ -723,18 +737,29 @@ export function ProfileScreen(): React.JSX.Element {
                   ) : null}
                 </View>
 
-                <View style={styles.xpRow}>
-                  <View style={styles.xpLabelRow}>
-                    <Text style={styles.xpLabel}>Next Level Progress</Text>
-                    <Text style={styles.xpPctText}>{Math.round(xpPercent)}%</Text>
-                  </View>
-                  <View style={styles.xpTrack}>
-                    <View style={[styles.xpFill, { width: `${xpPercent}%` }]} />
-                  </View>
-                  <Text style={styles.xpDetailText}>
-                    {summoner.xpSinceLastLevel.toLocaleString()} /{" "}
-                    {summoner.xpUntilNextLevel.toLocaleString()} XP
-                  </Text>
+                {/* Live / Offline Cached Sync Status Pill */}
+                <View style={styles.syncRow}>
+                  {lcuConnected ? (
+                    <View style={styles.livePill} testID="profile-live-pill">
+                      <View style={styles.liveDot} />
+                      <Text style={styles.livePillText}>Live</Text>
+                    </View>
+                  ) : lastSyncedAt ? (
+                    <View
+                      style={styles.cachedPill}
+                      testID="profile-last-synced"
+                    >
+                      <Clock size={11} color={HEXTECH.textSecondary} />
+                      <Text style={styles.cachedPillText}>
+                        Last synced {formatRelativeTime(lastSyncedAt)}
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={styles.cachedPill}>
+                      <Clock size={11} color={HEXTECH.textMuted} />
+                      <Text style={styles.cachedPillText}>Offline</Text>
+                    </View>
+                  )}
                 </View>
               </View>
 
@@ -752,7 +777,7 @@ export function ProfileScreen(): React.JSX.Element {
                 {refreshing ? (
                   <ActivityIndicator size="small" color={HEXTECH.gold} />
                 ) : (
-                  <RefreshCw size={18} color={HEXTECH.gold} />
+                  <RefreshCw size={17} color={HEXTECH.gold} />
                 )}
               </Pressable>
             </View>
@@ -761,7 +786,7 @@ export function ProfileScreen(): React.JSX.Element {
               <Shield size={28} color={HEXTECH.textMuted} />
               <Text style={styles.emptyTitle}>Waiting for Summoner Profile</Text>
               <Text style={styles.emptySubtitle}>
-                Launch League of Legends on your Windows PC or tap refresh to resync.
+                Open League of Legends on your PC to sync your profile and match history.
               </Text>
               <Pressable
                 onPress={() => void handleRefresh()}
@@ -771,170 +796,103 @@ export function ProfileScreen(): React.JSX.Element {
                 ]}
               >
                 <RefreshCw size={16} color={HEXTECH.bg} />
-                <Text style={styles.emptyRefreshText}>Refresh Profile</Text>
+                <Text style={styles.emptyRefreshText}>Refresh</Text>
               </Pressable>
             </View>
           )}
         </View>
 
-        {/* Ranked Cards Row: Solo/Duo & Ranked Flex */}
+        {/* 2. Ranked Solo/Duo & Ranked Flex Cards */}
         <View style={styles.rankedRow}>
           {renderRankedCard("RANKED SOLO / DUO", soloEntry)}
           {renderRankedCard("RANKED FLEX 5v5", flexEntry)}
         </View>
 
-        {/* OP.gg-Style Performance Analytics Card */}
+        {/* 3. Compact Recent Performance Strip */}
         <View style={styles.analyticsCard} testID="profile-analytics-card">
           <View style={styles.sectionHeader}>
-            <BarChart3 size={18} color={HEXTECH.gold} />
+            <BarChart3 size={16} color={HEXTECH.gold} />
             <Text style={styles.sectionTitle}>
-              RECENT PERFORMANCE ({analytics.totalGames} GAMES)
+              RECENT ({analytics.totalGames} GAMES)
             </Text>
             {analytics.totalGames > 0 ? (
-              <View style={styles.wlPill}>
-                <Text style={styles.wlPillWin}>{analytics.wins}W</Text>
-                <Text style={styles.wlPillSep}>/</Text>
-                <Text style={styles.wlPillLoss}>{analytics.losses}L</Text>
-              </View>
+              <Text style={styles.wlCompactText}>
+                <Text style={{ color: HEXTECH.cyan }}>{analytics.wins}W</Text>{" "}
+                <Text style={{ color: HEXTECH.crimson }}>{analytics.losses}L</Text>
+              </Text>
             ) : null}
           </View>
 
           {analytics.totalGames > 0 ? (
-            <>
-              {/* Winrate & KDA Summary Row */}
-              <View style={styles.analyticsTopGrid}>
-                <View style={styles.analyticsStatBox}>
-                  <Text style={styles.analyticsBoxLabel}>WINRATE</Text>
-                  <Text style={[styles.analyticsBigNum, { color: overallWrColor }]}>
-                    {analytics.winrate}%
-                  </Text>
-                  <View style={styles.barTrack}>
-                    <View
-                      style={[
-                        styles.barFill,
-                        {
-                          width: `${analytics.winrate}%`,
-                          backgroundColor: overallWrColor,
-                        },
-                      ]}
-                    />
-                  </View>
-                </View>
-
-                <View style={styles.analyticsStatBox}>
-                  <Text style={styles.analyticsBoxLabel}>AVG K / D / A</Text>
-                  <Text style={styles.analyticsKdaAvg}>
-                    {analytics.avgKills.toFixed(1)} /{" "}
-                    <Text style={styles.deathsText}>
-                      {analytics.avgDeaths.toFixed(1)}
-                    </Text>{" "}
-                    / {analytics.avgAssists.toFixed(1)}
-                  </Text>
-                  <Text
-                    style={[styles.analyticsKdaRatio, { color: overallKdaColor }]}
-                  >
-                    {formatKdaRatio(
-                      analytics.avgKills,
-                      analytics.avgDeaths,
-                      analytics.avgAssists
-                    )}{" "}
-                    KDA
-                  </Text>
-                </View>
+            <View style={styles.perfStripRow}>
+              {/* Winrate */}
+              <View style={styles.perfMetricCol}>
+                <Text style={styles.perfLabel}>WINRATE</Text>
+                <Text style={[styles.perfBigVal, { color: overallWrColor }]}>
+                  {analytics.winrate}%
+                </Text>
               </View>
 
-              {/* CS/min, Avg Damage, Avg Vision */}
-              <View style={styles.microStatsRow}>
-                <View style={styles.microStatPill}>
-                  <Crosshair size={14} color={HEXTECH.cyan} />
-                  <View>
-                    <Text style={styles.microStatValue}>
-                      {analytics.avgCsPerMin.toFixed(1)} /m
-                    </Text>
-                    <Text style={styles.microStatLabel}>Avg CS</Text>
-                  </View>
-                </View>
+              <View style={styles.perfDivider} />
 
-                <View style={styles.microStatPill}>
-                  <Flame size={14} color={HEXTECH.crimson} />
-                  <View>
-                    <Text style={styles.microStatValue}>
-                      {formatDamage(analytics.avgDamage)}
-                    </Text>
-                    <Text style={styles.microStatLabel}>Avg Damage</Text>
-                  </View>
-                </View>
-
-                <View style={styles.microStatPill}>
-                  <Eye size={14} color={HEXTECH.gold} />
-                  <View>
-                    <Text style={styles.microStatValue}>
-                      {analytics.avgVision.toFixed(1)}
-                    </Text>
-                    <Text style={styles.microStatLabel}>Vision Score</Text>
-                  </View>
-                </View>
+              {/* Avg KDA */}
+              <View style={styles.perfMetricCol}>
+                <Text style={styles.perfLabel}>AVG KDA</Text>
+                <Text style={styles.perfKdaVal}>
+                  {analytics.avgKills.toFixed(1)}/
+                  <Text style={styles.deathsText}>
+                    {analytics.avgDeaths.toFixed(1)}
+                  </Text>
+                  /{analytics.avgAssists.toFixed(1)}
+                </Text>
+                <Text style={[styles.perfKdaSub, { color: overallKdaColor }]}>
+                  {formatKdaRatio(
+                    analytics.avgKills,
+                    analytics.avgDeaths,
+                    analytics.avgAssists
+                  )}
+                </Text>
               </View>
 
-              {/* Top 3 Played Champions Strip */}
-              {analytics.topChampions.length > 0 ? (
-                <View style={styles.topChampsSection}>
-                  <View style={styles.topChampsHeader}>
-                    <Trophy size={14} color={HEXTECH.gold} />
-                    <Text style={styles.topChampsTitle}>TOP PLAYED CHAMPIONS</Text>
-                  </View>
-                  <View style={styles.topChampsStrip}>
-                    {analytics.topChampions.map((champ) => {
-                      const meta = service.getChampion(champ.championId);
-                      const champWrColor = getWinrateColor(champ.winrate, champ.games);
-                      const champKdaColor = getKdaColor(
-                        champ.kills,
-                        champ.deaths,
-                        champ.assists
-                      );
-                      return (
-                        <View
-                          key={`top-champ-${champ.championId}`}
-                          style={styles.topChampCard}
-                        >
-                          <CdnImage
-                            source={service.getChampionIconUrl(champ.championId)}
-                            size={36}
-                            borderRadius={8}
-                            alt={meta?.name ?? `Champion ${champ.championId}`}
-                          />
-                          <View style={styles.topChampMeta}>
-                            <Text style={styles.topChampName} numberOfLines={1}>
-                              {meta?.name ?? `#${champ.championId}`}
-                            </Text>
-                            <Text style={styles.topChampSub}>
-                              <Text style={{ color: champWrColor, fontWeight: "700" }}>
-                                {champ.winrate}%
-                              </Text>{" "}
-                              • {champ.games}G
-                            </Text>
-                            <Text style={[styles.topChampKda, { color: champKdaColor }]}>
-                              {formatKdaRatio(champ.kills, champ.deaths, champ.assists)}
-                            </Text>
-                          </View>
-                        </View>
-                      );
-                    })}
-                  </View>
+              <View style={styles.perfDivider} />
+
+              {/* Top 3 Champions */}
+              <View style={styles.perfTopChampsCol}>
+                <Text style={styles.perfLabel}>TOP CHAMPS</Text>
+                <View style={styles.topChampIconsRow}>
+                  {analytics.topChampions.map((champ) => {
+                    const meta = service.getChampion(champ.championId);
+                    return (
+                      <View
+                        key={`top-champ-${champ.championId}`}
+                        style={styles.topChampIconWrap}
+                      >
+                        <CdnImage
+                          source={service.getChampionIconUrl(champ.championId)}
+                          size={34}
+                          borderRadius={17}
+                          alt={meta?.name ?? `Champion ${champ.championId}`}
+                        />
+                        <Text style={styles.topChampMiniWr}>
+                          {champ.winrate}%
+                        </Text>
+                      </View>
+                    );
+                  })}
                 </View>
-              ) : null}
-            </>
+              </View>
+            </View>
           ) : (
             <Text style={styles.emptySubtitle}>
-              Play matches or resync to generate your 20-game OP.gg analytics breakdown.
+              Play matches or refresh to view your recent performance summary.
             </Text>
           )}
         </View>
 
-        {/* 20-Game Match History Feed */}
+        {/* 4. Clean Match History Cards */}
         <View style={styles.historySection}>
           <View style={styles.sectionHeader}>
-            <Swords size={18} color={HEXTECH.cyan} />
+            <Swords size={16} color={HEXTECH.cyan} />
             <Text style={styles.sectionTitle}>MATCH HISTORY</Text>
             <Text style={styles.sectionCount}>
               {recentGames.length} {recentGames.length === 1 ? "Game" : "Games"}
@@ -944,9 +902,9 @@ export function ProfileScreen(): React.JSX.Element {
           {recentGames.length === 0 ? (
             <View style={styles.emptyHistoryBox}>
               <Award size={26} color={HEXTECH.textMuted} />
-              <Text style={styles.emptyTitle}>No Recent Matches Found</Text>
+              <Text style={styles.emptyTitle}>No Recent Matches</Text>
               <Text style={styles.emptySubtitle}>
-                Recent matches from your League client will appear here automatically.
+                Your match history will appear here once League syncs.
               </Text>
             </View>
           ) : (
@@ -955,25 +913,19 @@ export function ProfileScreen(): React.JSX.Element {
                 const me = findLocalParticipant(game, summoner);
                 if (!me) return null;
 
-                const isWin = me.stats.win;
+                const stats = me.stats;
+                const kills = stats?.kills ?? 0;
+                const deaths = stats?.deaths ?? 0;
+                const assists = stats?.assists ?? 0;
+                const isWin = Boolean(stats?.win);
                 const accentColor = isWin ? HEXTECH.cyan : HEXTECH.crimson;
-                const cs =
-                  (me.stats.totalMinionsKilled || 0) +
-                  (me.stats.neutralMinionsKilled || 0);
-                const csPerMin = (
-                  cs / Math.max(1, (game.gameDuration || 60) / 60)
-                ).toFixed(1);
                 const queueName = resolveQueueName(
-                  game.queueId,
+                  game.queueId ?? 0,
                   queues,
                   game.gameMode
                 );
-                const kdaColor = getKdaColor(
-                  me.stats.kills,
-                  me.stats.deaths,
-                  me.stats.assists
-                );
-                const champMeta = service.getChampion(me.championId);
+                const kdaColor = getKdaColor(kills, deaths, assists);
+                const champMeta = service.getChampion(me.championId ?? 0);
 
                 return (
                   <Pressable
@@ -989,7 +941,7 @@ export function ProfileScreen(): React.JSX.Element {
                       champMeta?.name ?? "Champion"
                     } in ${queueName}`}
                   >
-                    {/* Left Victory / Defeat Bar */}
+                    {/* Crisp Victory / Defeat Bar */}
                     <View
                       style={[
                         styles.matchResultBar,
@@ -1010,47 +962,41 @@ export function ProfileScreen(): React.JSX.Element {
                             • {queueName}
                           </Text>
                         </View>
-                        <View style={styles.matchMetaRight}>
-                          <Clock size={11} color={HEXTECH.textMuted} />
-                          <Text style={styles.matchTimeLabel}>
-                            {formatDuration(game.gameDuration)}
-                          </Text>
-                          {game.gameCreation ? (
-                            <Text style={styles.matchTimeDot}>
-                              • {formatRelativeTime(game.gameCreation)}
-                            </Text>
-                          ) : null}
-                        </View>
+                        <Text style={styles.matchTimeLabel}>
+                          {formatDuration(game.gameDuration)}
+                          {game.gameCreation
+                            ? ` • ${formatRelativeTime(game.gameCreation)}`
+                            : ""}
+                        </Text>
                       </View>
 
-                      {/* Middle Line */}
+                      {/* Main Row: Champ + Spells/Runes + KDA */}
                       <View style={styles.matchMainRow}>
                         <View style={styles.champWrap}>
                           <CdnImage
-                            source={service.getChampionIconUrl(me.championId)}
-                            size={50}
+                            source={service.getChampionIconUrl(me.championId ?? 0)}
+                            size={48}
                             borderRadius={RADIUS.md}
-                            alt={champMeta?.name ?? `Champion ${me.championId}`}
+                            alt={champMeta?.name ?? `Champion ${me.championId ?? 0}`}
                           />
                           <View style={styles.champLevelPill}>
                             <Text style={styles.champLevelText}>
-                              {me.stats.champLevel}
+                              {stats?.champLevel ?? 1}
                             </Text>
                           </View>
                         </View>
 
-                        {/* 2 Spells + Keystone + Secondary Rune Tree */}
                         <View style={styles.spellsRunesGrid}>
                           <View style={styles.iconColumn}>
                             <CdnImage
-                              source={service.getSummonerSpellIconUrl(me.spell1Id)}
-                              size={22}
+                              source={service.getSummonerSpellIconUrl(me.spell1Id ?? 4)}
+                              size={21}
                               borderRadius={4}
                               alt="Summoner Spell 1"
                             />
                             <CdnImage
-                              source={service.getSummonerSpellIconUrl(me.spell2Id)}
-                              size={22}
+                              source={service.getSummonerSpellIconUrl(me.spell2Id ?? 14)}
+                              size={21}
                               borderRadius={4}
                               alt="Summoner Spell 2"
                             />
@@ -1058,16 +1004,18 @@ export function ProfileScreen(): React.JSX.Element {
                           <View style={styles.iconColumn}>
                             <View style={styles.runeIconBg}>
                               <CdnImage
-                                source={service.getRuneIconUrl(me.stats.perk0)}
-                                size={20}
+                                source={service.getRuneIconUrl(stats?.perk0 ?? 8000)}
+                                size={19}
                                 borderRadius={10}
                                 alt="Keystone Rune"
                               />
                             </View>
                             <View style={styles.runeIconBg}>
                               <CdnImage
-                                source={service.getRuneIconUrl(me.stats.perkSubStyle)}
-                                size={18}
+                                source={service.getRuneIconUrl(
+                                  stats?.perkSubStyle ?? 8100
+                                )}
+                                size={17}
                                 borderRadius={9}
                                 alt="Secondary Rune Tree"
                               />
@@ -1075,38 +1023,22 @@ export function ProfileScreen(): React.JSX.Element {
                           </View>
                         </View>
 
-                        {/* K/D/A + Ratio */}
                         <View style={styles.matchKdaBlock}>
                           <Text style={styles.matchKdaMain}>
-                            {me.stats.kills} /{" "}
-                            <Text style={styles.deathsText}>{me.stats.deaths}</Text> /{" "}
-                            {me.stats.assists}
+                            {kills} /{" "}
+                            <Text style={styles.deathsText}>{deaths}</Text> /{" "}
+                            {assists}
                           </Text>
                           <Text style={[styles.matchKdaRatioText, { color: kdaColor }]}>
-                            {formatKdaRatio(
-                              me.stats.kills,
-                              me.stats.deaths,
-                              me.stats.assists
-                            )}{" "}
-                            KDA
-                          </Text>
-                        </View>
-
-                        {/* CS & Damage */}
-                        <View style={styles.matchCsBlock}>
-                          <Text style={styles.matchCsMain}>
-                            {cs} CS ({csPerMin}/m)
-                          </Text>
-                          <Text style={styles.matchDmgSub}>
-                            {formatDamage(me.stats.totalDamageDealtToChampions)} DMG
+                            {formatKdaRatio(kills, deaths, assists)} KDA
                           </Text>
                         </View>
                       </View>
 
-                      {/* Bottom Row: 6 Items + Trinket */}
+                      {/* Bottom Row: Compact 6+1 Items */}
                       <View style={styles.matchBottomRow}>
-                        {renderItemSlots(me.stats, 26)}
-                        <Text style={styles.tapDetailHint}>10P Breakdown ›</Text>
+                        {renderItemSlots(stats, 25)}
+                        <Text style={styles.tapDetailHint}>Details ›</Text>
                       </View>
                     </View>
                   </Pressable>
@@ -1123,7 +1055,11 @@ export function ProfileScreen(): React.JSX.Element {
         onClose={handleCloseMatch}
         title={
           activeGame
-            ? resolveQueueName(activeGame.queueId, queues, activeGame.gameMode)
+            ? resolveQueueName(
+                activeGame.queueId ?? 0,
+                queues,
+                activeGame.gameMode
+              )
             : "Match Breakdown"
         }
         subtitle={
@@ -1131,12 +1067,13 @@ export function ProfileScreen(): React.JSX.Element {
             ? `${formatDuration(activeGame.gameDuration)} • ${formatRelativeTime(
                 activeGame.gameCreation
               )}`
-            : "Loading 10-player stats..."
+            : "Loading scoreboard..."
         }
         maxHeightRatio={0.86}
         testID="match-breakdown-sheet"
       >
-        {loadingMatchDetail && (!activeGame || activeGame.participants.length <= 1) ? (
+        {loadingMatchDetail &&
+        (!activeGame || (activeGame.participants?.length ?? 0) <= 1) ? (
           <View style={styles.sheetLoading}>
             <ActivityIndicator size="large" color={HEXTECH.gold} />
             <Text style={styles.sheetLoadingText}>
@@ -1153,7 +1090,7 @@ export function ProfileScreen(): React.JSX.Element {
               : null}
             {blueTeam.length === 0 && redTeam.length === 0 ? (
               <Text style={styles.emptySubtitle}>
-                Full participant telemetry is unavailable for this match.
+                Full participant details are unavailable for this match.
               </Text>
             ) : null}
           </View>
@@ -1166,7 +1103,7 @@ export function ProfileScreen(): React.JSX.Element {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: HEXTECH.bg,
+    backgroundColor: "transparent",
   },
   scroll: {
     flex: 1,
@@ -1181,7 +1118,7 @@ const styles = StyleSheet.create({
     alignSelf: "center",
   },
   summonerCard: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderWidth: 1,
     borderColor: HEXTECH.borderGold,
     borderRadius: RADIUS.lg,
@@ -1199,7 +1136,7 @@ const styles = StyleSheet.create({
   },
   avatarRing: {
     padding: 2,
-    borderRadius: 38,
+    borderRadius: 36,
     borderWidth: 2,
     borderColor: HEXTECH.gold,
     backgroundColor: HEXTECH.bg,
@@ -1212,13 +1149,13 @@ const styles = StyleSheet.create({
     borderColor: HEXTECH.gold,
     borderRadius: RADIUS.pill,
     paddingHorizontal: 8,
-    paddingVertical: 2,
+    paddingVertical: 1,
   },
   levelBadgeText: {
     color: HEXTECH.gold,
     fontSize: 10,
     fontWeight: "800",
-    letterSpacing: 0.4,
+    letterSpacing: 0.3,
   },
   summonerIdentity: {
     flex: 1,
@@ -1232,7 +1169,7 @@ const styles = StyleSheet.create({
   },
   gameNameText: {
     color: HEXTECH.goldLight,
-    fontSize: 19,
+    fontSize: 20,
     fontWeight: "800",
   },
   tagLineText: {
@@ -1240,47 +1177,53 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
   },
-  xpRow: {
-    gap: 4,
-  },
-  xpLabelRow: {
+  syncRow: {
     flexDirection: "row",
-    justifyContent: "space-between",
     alignItems: "center",
   },
-  xpLabel: {
+  livePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    backgroundColor: TINT.greenSoft,
+    borderWidth: 1,
+    borderColor: "rgba(34, 197, 94, 0.4)",
+  },
+  liveDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: HEXTECH.green,
+  },
+  livePillText: {
+    color: HEXTECH.green,
+    fontSize: 11,
+    fontWeight: "800",
+  },
+  cachedPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    backgroundColor: TINT.elevatedGlass,
+    borderWidth: 1,
+    borderColor: HEXTECH.border,
+  },
+  cachedPillText: {
     color: HEXTECH.textSecondary,
     fontSize: 11,
     fontWeight: "600",
   },
-  xpPctText: {
-    color: HEXTECH.cyan,
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  xpTrack: {
-    height: 6,
-    borderRadius: RADIUS.pill,
-    backgroundColor: TINT.bgSlot,
-    overflow: "hidden",
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-  },
-  xpFill: {
-    height: "100%",
-    backgroundColor: HEXTECH.cyan,
-    borderRadius: RADIUS.pill,
-  },
-  xpDetailText: {
-    color: HEXTECH.textMuted,
-    fontSize: 10,
-    fontWeight: "500",
-  },
   refreshBtn: {
-    width: TOUCH_TARGET.min,
-    height: TOUCH_TARGET.min,
+    width: 44,
+    height: 44,
     borderRadius: RADIUS.md,
-    backgroundColor: HEXTECH.surfaceElevated,
+    backgroundColor: TINT.elevatedGlass,
     borderWidth: 1,
     borderColor: HEXTECH.borderGold,
     alignItems: "center",
@@ -1323,11 +1266,11 @@ const styles = StyleSheet.create({
   },
   rankedCard: {
     flex: 1,
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     borderRadius: RADIUS.lg,
-    padding: 12,
+    padding: 13,
     gap: 10,
   },
   rankedQueueTitle: {
@@ -1348,37 +1291,21 @@ const styles = StyleSheet.create({
   rankedTierText: {
     color: HEXTECH.goldLight,
     fontSize: 13,
-    fontWeight: "800",
+    fontWeight: "900",
+    letterSpacing: 0.3,
   },
   rankedLpText: {
     color: HEXTECH.gold,
-    fontSize: 12,
-    fontWeight: "700",
+    fontSize: 13,
+    fontWeight: "800",
   },
   rankedRecordText: {
     color: HEXTECH.textSecondary,
     fontSize: 11,
     fontWeight: "600",
   },
-  wrBarSection: {
-    gap: 4,
-  },
-  wrLabelRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-  },
-  wrCaption: {
-    color: HEXTECH.textMuted,
-    fontSize: 10,
-    fontWeight: "600",
-  },
-  wrValue: {
-    fontSize: 11,
-    fontWeight: "800",
-  },
   barTrack: {
-    height: 6,
+    height: 4,
     borderRadius: RADIUS.pill,
     backgroundColor: TINT.bgSlot,
     overflow: "hidden",
@@ -1388,7 +1315,7 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.pill,
   },
   analyticsCard: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     borderRadius: RADIUS.lg,
@@ -1405,152 +1332,80 @@ const styles = StyleSheet.create({
     color: HEXTECH.goldLight,
     fontSize: 12,
     fontWeight: "800",
-    letterSpacing: 1.2,
+    letterSpacing: 1.1,
   },
   sectionCount: {
     color: HEXTECH.textSecondary,
     fontSize: 12,
     fontWeight: "600",
   },
-  wlPill: {
+  wlCompactText: {
+    fontSize: 12,
+    fontWeight: "800",
+  },
+  perfStripRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
-    backgroundColor: HEXTECH.surfaceElevated,
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-    borderRadius: RADIUS.pill,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-  },
-  wlPillWin: {
-    color: HEXTECH.cyan,
-    fontSize: 11,
-    fontWeight: "800",
-  },
-  wlPillSep: {
-    color: HEXTECH.textMuted,
-    fontSize: 11,
-  },
-  wlPillLoss: {
-    color: HEXTECH.crimson,
-    fontSize: 11,
-    fontWeight: "800",
-  },
-  analyticsTopGrid: {
-    flexDirection: "row",
     gap: 10,
   },
-  analyticsStatBox: {
-    flex: 1,
-    backgroundColor: HEXTECH.surfaceElevated,
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-    borderRadius: RADIUS.md,
-    padding: 12,
-    gap: 6,
+  perfMetricCol: {
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 2,
+    minWidth: 74,
   },
-  analyticsBoxLabel: {
+  perfLabel: {
     color: HEXTECH.textMuted,
-    fontSize: 10,
-    fontWeight: "700",
+    fontSize: 9,
+    fontWeight: "800",
     letterSpacing: 0.9,
   },
-  analyticsBigNum: {
-    fontSize: 24,
+  perfBigVal: {
+    fontSize: 22,
     fontWeight: "900",
   },
-  analyticsKdaAvg: {
+  perfKdaVal: {
     color: HEXTECH.goldLight,
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: "800",
   },
-  analyticsKdaRatio: {
-    fontSize: 13,
+  perfKdaSub: {
+    fontSize: 11,
     fontWeight: "800",
+  },
+  perfDivider: {
+    width: 1,
+    height: 42,
+    backgroundColor: HEXTECH.border,
+  },
+  perfTopChampsCol: {
+    flex: 1,
+    alignItems: "center",
+    gap: 5,
+  },
+  topChampIconsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+  },
+  topChampIconWrap: {
+    alignItems: "center",
+    gap: 2,
+  },
+  topChampMiniWr: {
+    color: HEXTECH.textSecondary,
+    fontSize: 10,
+    fontWeight: "700",
   },
   deathsText: {
     color: HEXTECH.crimson,
-  },
-  microStatsRow: {
-    flexDirection: "row",
-    gap: 8,
-  },
-  microStatPill: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: TINT.bgSlot,
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-    borderRadius: RADIUS.md,
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-  },
-  microStatValue: {
-    color: HEXTECH.goldLight,
-    fontSize: 13,
-    fontWeight: "800",
-  },
-  microStatLabel: {
-    color: HEXTECH.textMuted,
-    fontSize: 10,
-    fontWeight: "600",
-  },
-  topChampsSection: {
-    gap: 8,
-    paddingTop: 2,
-  },
-  topChampsHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  topChampsTitle: {
-    color: HEXTECH.textSecondary,
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: 1,
-  },
-  topChampsStrip: {
-    flexDirection: "row",
-    gap: 8,
-  },
-  topChampCard: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: HEXTECH.surfaceElevated,
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-    borderRadius: RADIUS.md,
-    padding: 8,
-  },
-  topChampMeta: {
-    flex: 1,
-    gap: 1,
-  },
-  topChampName: {
-    color: HEXTECH.goldLight,
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  topChampSub: {
-    color: HEXTECH.textSecondary,
-    fontSize: 10,
-    fontWeight: "600",
-  },
-  topChampKda: {
-    fontSize: 10,
-    fontWeight: "800",
   },
   historySection: {
     gap: 10,
   },
   emptyHistoryBox: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     borderRadius: RADIUS.lg,
@@ -1563,24 +1418,23 @@ const styles = StyleSheet.create({
   },
   matchCard: {
     flexDirection: "row",
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     borderRadius: RADIUS.md,
     overflow: "hidden",
-    minHeight: 110,
   },
   matchCardPressed: {
     opacity: 0.82,
     borderColor: HEXTECH.borderGold,
   },
   matchResultBar: {
-    width: 6,
+    width: 5,
   },
   matchCardBody: {
     flex: 1,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 11,
     gap: 9,
   },
   matchMetaTop: {
@@ -1606,19 +1460,10 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     flexShrink: 1,
   },
-  matchMetaRight: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
   matchTimeLabel: {
-    color: HEXTECH.textSecondary,
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  matchTimeDot: {
     color: HEXTECH.textMuted,
     fontSize: 11,
+    fontWeight: "600",
   },
   matchMainRow: {
     flexDirection: "row",
@@ -1632,8 +1477,8 @@ const styles = StyleSheet.create({
     position: "absolute",
     right: -3,
     bottom: -3,
-    minWidth: 20,
-    height: 18,
+    minWidth: 19,
+    height: 17,
     paddingHorizontal: 4,
     borderRadius: RADIUS.pill,
     backgroundColor: HEXTECH.bg,
@@ -1644,7 +1489,7 @@ const styles = StyleSheet.create({
   },
   champLevelText: {
     color: HEXTECH.goldLight,
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: "800",
   },
   spellsRunesGrid: {
@@ -1656,8 +1501,8 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   runeIconBg: {
-    width: 22,
-    height: 22,
+    width: 21,
+    height: 21,
     borderRadius: 11,
     backgroundColor: TINT.bgSlot,
     borderWidth: 1,
@@ -1667,30 +1512,17 @@ const styles = StyleSheet.create({
   },
   matchKdaBlock: {
     flex: 1,
+    alignItems: "flex-end",
     gap: 2,
   },
   matchKdaMain: {
     color: HEXTECH.goldLight,
-    fontSize: 15,
+    fontSize: 16,
     fontWeight: "800",
   },
   matchKdaRatioText: {
     fontSize: 11,
     fontWeight: "700",
-  },
-  matchCsBlock: {
-    alignItems: "flex-end",
-    gap: 2,
-  },
-  matchCsMain: {
-    color: HEXTECH.text,
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  matchDmgSub: {
-    color: HEXTECH.textSecondary,
-    fontSize: 11,
-    fontWeight: "600",
   },
   matchBottomRow: {
     flexDirection: "row",

@@ -8,6 +8,7 @@ import {
   parseLeagueUxCommandLine,
   parseLockfileContent,
   parsePowerShellCimOutput,
+  parseRiotClientInstallsJson,
   parseRiotProductSettingsYaml,
   parseWmicCsvOutput,
   type CommandRunner,
@@ -108,7 +109,7 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
     it("falls back seamlessly to ExecutablePath adjacent lockfile when CommandLine is empty due to UAC elevation", async () => {
       const psOutput = JSON.stringify({
         ProcessId: 22014,
-        ExecutablePath: "D:\\Games\\League of Legends\\LeagueClientUx.exe",
+        ExecutablePath: "H:\\CustomRiot\\League of Legends\\LeagueClientUx.exe",
         CommandLine: "",
       });
 
@@ -120,7 +121,7 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
       });
 
       const fsAdapter = createMemoryFs({
-        "D:\\Games\\League of Legends\\lockfile":
+        "H:\\CustomRiot\\League of Legends\\lockfile":
           "LeagueClient:22014:58910:UacFallbackSecret_77:https",
       });
 
@@ -136,9 +137,49 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
         password: "UacFallbackSecret_77",
         protocol: "https",
         source: "lockfile",
-        installDir: "D:\\Games\\League of Legends",
+        installDir: "H:\\CustomRiot\\League of Legends",
       });
       // PowerShell alone resolved via ExecutablePath -> lockfile without needing WMIC
+      expect(commandRunner).toHaveBeenCalledTimes(1);
+    });
+
+    it("resolves credentials via PowerShell shared-read LockfileContent even when direct fs read fails due to file lock", async () => {
+      const psOutput = JSON.stringify({
+        ProcessId: 33019,
+        ExecutablePath: "H:\\LockedVault\\League of Legends\\LeagueClientUx.exe",
+        CommandLine: "",
+        LockfileContent:
+          "LeagueClient:33019:59123:SharedReadPowerShellTok_88:https",
+      });
+
+      const commandRunner: CommandRunner = vi.fn(async (cmd) => {
+        if (cmd === "powershell.exe") {
+          return { stdout: psOutput, stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 1 };
+      });
+
+      const lockedFs: FsAdapter = {
+        existsSync: () => false,
+        readFileSync: () => {
+          throw new Error("EBUSY: resource busy or locked");
+        },
+      };
+
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        commandRunner,
+        fsAdapter: lockedFs,
+      });
+
+      expect(creds).toEqual({
+        pid: 33019,
+        port: 59123,
+        password: "SharedReadPowerShellTok_88",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "H:\\LockedVault\\League of Legends",
+      });
       expect(commandRunner).toHaveBeenCalledTimes(1);
     });
   });
@@ -236,7 +277,7 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
       ].join("\n");
 
       expect(parseRiotProductSettingsYaml(yamlContent)).toBe(
-        "F:/RiotCustom/League of Legends"
+        "F:\\RiotCustom\\League of Legends"
       );
 
       const fsAdapter = createMemoryFs({
@@ -246,9 +287,10 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
           "LeagueClient:7777:55512:YamlResolvedToken:https",
       });
 
+      const spyRunner = vi.fn(failingRunner);
       const creds = await discoverLcuCredentials({
         platform: "win32",
-        commandRunner: failingRunner,
+        commandRunner: spyRunner,
         fsAdapter,
         env: { PROGRAMDATA: "C:\\ProgramData" },
       });
@@ -261,6 +303,72 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
         source: "lockfile",
         installDir: "F:\\RiotCustom\\League of Legends",
       });
+      // Fast lockfile scan succeeds in <1ms without spawning PowerShell
+      expect(spyRunner).not.toHaveBeenCalled();
+    });
+
+    it("resolves candidate League install dirs from RiotClientInstalls.json before spawning PowerShell", async () => {
+      const installsJson = JSON.stringify({
+        associated_client: {
+          "E:/CustomRiotInstall/League of Legends/":
+            "C:/Riot Games/Riot Client/RiotClientServices.exe",
+        },
+        rc_default: "D:/RiotGamesRoot/Riot Client/RiotClientServices.exe",
+      });
+
+      const parsedDirs = parseRiotClientInstallsJson(installsJson);
+      expect(parsedDirs).toContain("E:\\CustomRiotInstall\\League of Legends");
+      expect(parsedDirs).toContain("D:\\RiotGamesRoot\\League of Legends");
+      expect(parsedDirs).toContain("C:\\Riot Games\\League of Legends");
+
+      const fsAdapter = createMemoryFs({
+        "C:\\ProgramData\\Riot Games\\RiotClientInstalls.json": installsJson,
+        "E:\\CustomRiotInstall\\League of Legends\\lockfile":
+          "LeagueClient:6123:57777:InstallsJsonTok:https",
+      });
+
+      const spyRunner = vi.fn(failingRunner);
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        commandRunner: spyRunner,
+        fsAdapter,
+        env: { PROGRAMDATA: "C:\\ProgramData" },
+      });
+
+      expect(creds).toEqual({
+        pid: 6123,
+        port: 57777,
+        password: "InstallsJsonTok",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "E:\\CustomRiotInstall\\League of Legends",
+      });
+      expect(spyRunner).not.toHaveBeenCalled();
+    });
+
+    it("checks expanded Windows drive fallbacks (C-G) in <1ms before spawning PowerShell", async () => {
+      const fsAdapter = createMemoryFs({
+        "F:\\Games\\League of Legends\\lockfile":
+          "LeagueClient:4512:56611:FastDriveFallbackTok:https",
+      });
+
+      const spyRunner = vi.fn(failingRunner);
+      const creds = await discoverLcuCredentials({
+        platform: "win32",
+        commandRunner: spyRunner,
+        fsAdapter,
+        env: { PROGRAMDATA: "C:\\ProgramData" },
+      });
+
+      expect(creds).toEqual({
+        pid: 4512,
+        port: 56611,
+        password: "FastDriveFallbackTok",
+        protocol: "https",
+        source: "lockfile",
+        installDir: "F:\\Games\\League of Legends",
+      });
+      expect(spyRunner).not.toHaveBeenCalled();
     });
 
     it("falls back to C:\\Riot Games\\League of Legends\\lockfile when metadata is absent", async () => {
@@ -404,6 +512,37 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
       } finally {
         watcher.stop();
       }
+    });
+
+    it("guards pollOnce() with an in-flight boolean so slow PowerShell polls never pile up concurrently", async () => {
+      let activeCalls = 0;
+      let maxConcurrentCalls = 0;
+      let totalCalls = 0;
+
+      const slowRunner: CommandRunner = async () => {
+        totalCalls += 1;
+        activeCalls += 1;
+        maxConcurrentCalls = Math.max(maxConcurrentCalls, activeCalls);
+        await new Promise((r) => setTimeout(r, 60));
+        activeCalls -= 1;
+        return { stdout: "", stderr: "", exitCode: 1 };
+      };
+
+      const watcher = new LcuDiscoveryWatcher({
+        platform: "win32",
+        commandRunner: slowRunner,
+        fsAdapter: createMemoryFs({}),
+      });
+
+      await Promise.all([
+        watcher.pollOnce(),
+        watcher.pollOnce(),
+        watcher.pollOnce(),
+      ]);
+
+      expect(maxConcurrentCalls).toBe(1);
+      // 1 PowerShell + 1 WMIC from the single non-overlapping poll
+      expect(totalCalls).toBe(2);
     });
   });
 });

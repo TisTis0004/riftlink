@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Platform,
   Pressable,
   SafeAreaView,
   StyleSheet,
   Text,
   View,
+  type ViewStyle,
 } from "react-native";
 import {
   AlertCircle,
@@ -21,6 +23,8 @@ import { HEXTECH, RADIUS, TOUCH_TARGET } from "./theme/hextech";
 import { useRiftStore, type ActiveTab, type ToastMessage } from "./state/store";
 import { useAssetsStore } from "./state/assets-store";
 import { extractInitialPairingUrlFromWindow } from "./platform/adapters";
+import { AmbientBackground } from "./components/AmbientBackground";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ConnectionBar } from "./components/ConnectionBar";
 import { PartyInviteBanner } from "./components/PartyInviteBanner";
 import { ReadyCheckModal } from "./components/ReadyCheckModal";
@@ -30,6 +34,44 @@ import { LobbyScreen } from "./screens/LobbyScreen";
 import { SocialScreen } from "./screens/SocialScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { ChampSelectScreen } from "./screens/ChampSelectScreen";
+
+const TRANSITION_STYLE_ID = "riftlink-screen-transition-css";
+
+function ensureScreenTransitionStyles(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById(TRANSITION_STYLE_ID)) return;
+
+  const styleEl = document.createElement("style");
+  styleEl.id = TRANSITION_STYLE_ID;
+  styleEl.textContent = `
+@keyframes riftlinkScreenEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .riftlink-screen-enter {
+    animation: none !important;
+  }
+}
+`;
+  document.head.appendChild(styleEl);
+}
+
+const WEB_SCREEN_ENTER_STYLE: ViewStyle | undefined =
+  Platform.OS === "web"
+    ? ({
+        animationName: "riftlinkScreenEnter",
+        animationDuration: "160ms",
+        animationTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        animationFillMode: "both",
+      } as unknown as ViewStyle)
+    : undefined;
 
 function getToastAccent(type: ToastMessage["type"]): string {
   switch (type) {
@@ -104,9 +146,9 @@ const ToastStack: React.FC = () => {
 
 export function App(): React.JSX.Element {
   const connectionMode = useRiftStore((s) => s.connectionMode);
+  const connectionError = useRiftStore((s) => s.connectionError);
   const pairingPayload = useRiftStore((s) => s.pairingPayload);
   const deviceToken = useRiftStore((s) => s.deviceToken);
-  const lcuConnected = useRiftStore((s) => s.lcuConnected);
   const summoner = useRiftStore((s) => s.summoner);
   const gameflowPhase = useRiftStore((s) => s.gameflowPhase);
   const champSelect = useRiftStore((s) => s.champSelect);
@@ -117,8 +159,9 @@ export function App(): React.JSX.Element {
 
   const [peekingTabs, setPeekingTabs] = useState(false);
 
-  // Hydrate CDN catalog and bootstrap pairing / saved session on mount
+  // Hydrate CDN catalog, inject transition CSS, and bootstrap pairing / saved session
   useEffect(() => {
+    ensureScreenTransitionStyles();
     void useAssetsStore.getState().hydrate();
 
     const initialPairingUrl = extractInitialPairingUrlFromWindow();
@@ -129,12 +172,15 @@ export function App(): React.JSX.Element {
     }
   }, []);
 
+  // Keep paired shell open whenever user has a saved pairing, cached profile, or active connection
   const paired =
     connectionMode === "lan" ||
     connectionMode === "relay" ||
     connectionMode === "reconnecting" ||
+    summoner !== null ||
     (pairingPayload !== null &&
-      (deviceToken !== null || lcuConnected || summoner !== null));
+      (deviceToken !== null ||
+        (connectionMode !== "connecting" && connectionError === null)));
 
   const inChampSelect =
     gameflowPhase === "ChampSelect" && champSelect !== null;
@@ -178,7 +224,12 @@ export function App(): React.JSX.Element {
   if (!paired) {
     return (
       <SafeAreaView testID="app-unpaired-shell" style={styles.root}>
-        <PairingScreen />
+        <AmbientBackground />
+        <View style={styles.foreground}>
+          <ErrorBoundary fallbackTitle="Pairing Error">
+            <PairingScreen />
+          </ErrorBoundary>
+        </View>
         <ToastStack />
       </SafeAreaView>
     );
@@ -214,156 +265,172 @@ export function App(): React.JSX.Element {
     }
   };
 
+  const transitionKey = showChampSelect ? "champ-select" : activeTab;
+
   return (
     <SafeAreaView testID="app-paired-shell" style={styles.root}>
-      {/* Persistent Top Connection Status Bar */}
-      <ConnectionBar
-        onPressSettings={() => handleSelectNavTab("settings")}
-      />
+      <AmbientBackground />
 
-      {/* Persistent Party Invite Banner */}
-      <PartyInviteBanner />
+      <View style={styles.foreground}>
+        {/* Persistent Top Connection Status Bar */}
+        <ConnectionBar
+          onPressSettings={() => handleSelectNavTab("settings")}
+        />
 
-      {/* Main Content Stage */}
-      <View style={styles.stage}>
-        {showChampSelect ? (
-          <ChampSelectScreen onPeekTabs={() => setPeekingTabs(true)} />
-        ) : (
-          renderActiveTabScreen()
-        )}
-      </View>
+        {/* Persistent Party Invite Banner */}
+        <PartyInviteBanner />
 
-      {/* Bottom Hextech Navigation Bar (hidden while actively inside Champ Select) */}
-      {!showChampSelect ? (
-        <View testID="bottom-nav-bar" style={styles.navBar}>
-          <Pressable
-            testID="nav-tab-profile"
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeTab === "profile" }}
-            onPress={() => handleSelectNavTab("profile")}
-            style={styles.navItem}
+        {/* Main Content Stage */}
+        <View style={styles.stage}>
+          <ErrorBoundary
+            fallbackTitle="Screen Error"
+            onReset={() => setActiveTab("profile")}
           >
-            <User
-              size={20}
-              color={
-                activeTab === "profile" ? HEXTECH.gold : HEXTECH.textSecondary
-              }
-            />
-            <Text
-              style={[
-                styles.navLabel,
-                activeTab === "profile" && styles.navLabelActive,
-              ]}
+            <View
+              key={transitionKey}
+              style={[styles.stageTransition, WEB_SCREEN_ENTER_STYLE]}
             >
-              Profile
-            </Text>
-          </Pressable>
+              {showChampSelect ? (
+                <ChampSelectScreen onPeekTabs={() => setPeekingTabs(true)} />
+              ) : (
+                renderActiveTabScreen()
+              )}
+            </View>
+          </ErrorBoundary>
+        </View>
 
-          <Pressable
-            testID="nav-tab-lobby"
-            accessibilityRole="tab"
-            accessibilityState={{
-              selected:
-                activeTab === "play" ||
-                activeTab === "cosmetics" ||
-                (activeTab === "champ-select" && !inChampSelect),
-            }}
-            onPress={() => handleSelectNavTab("play")}
-            style={styles.navItem}
-          >
-            <Swords
-              size={20}
-              color={
-                activeTab === "play" || activeTab === "cosmetics"
-                  ? HEXTECH.gold
-                  : HEXTECH.textSecondary
-              }
-            />
-            <Text
-              style={[
-                styles.navLabel,
-                (activeTab === "play" || activeTab === "cosmetics") &&
-                  styles.navLabelActive,
-              ]}
-            >
-              Lobby
-            </Text>
-          </Pressable>
-
-          {inChampSelect && peekingTabs ? (
+        {/* Bottom Hextech Navigation Bar (hidden while actively inside Champ Select) */}
+        {!showChampSelect ? (
+          <View testID="bottom-nav-bar" style={styles.navBar}>
             <Pressable
-              testID="nav-tab-champ-select"
-              accessibilityRole="button"
-              accessibilityLabel="Return to Champion Select"
-              onPress={handleReturnToChampSelect}
-              style={({ pressed }: { pressed: boolean }) => [
-                styles.champSelectReturnBtn,
-                pressed && styles.champSelectReturnBtnPressed,
-              ]}
+              testID="nav-tab-profile"
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === "profile" }}
+              onPress={() => handleSelectNavTab("profile")}
+              style={styles.navItem}
             >
-              <Swords size={16} color={HEXTECH.bg} />
-              <Text style={styles.champSelectReturnText} numberOfLines={1}>
-                Draft
-              </Text>
-            </Pressable>
-          ) : null}
-
-          <Pressable
-            testID="nav-tab-social"
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeTab === "social" }}
-            onPress={() => handleSelectNavTab("social")}
-            style={styles.navItem}
-          >
-            <View style={styles.navIconWrap}>
-              <Users
+              <User
                 size={20}
                 color={
-                  activeTab === "social" ? HEXTECH.gold : HEXTECH.textSecondary
+                  activeTab === "profile" ? HEXTECH.gold : HEXTECH.textSecondary
                 }
               />
-              {socialBadgeCount > 0 ? (
-                <View testID="nav-social-badge" style={styles.navBadge}>
-                  <Text style={styles.navBadgeText}>
-                    {socialBadgeCount > 99 ? "99+" : socialBadgeCount}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-            <Text
-              style={[
-                styles.navLabel,
-                activeTab === "social" && styles.navLabelActive,
-              ]}
-            >
-              Social
-            </Text>
-          </Pressable>
+              <Text
+                style={[
+                  styles.navLabel,
+                  activeTab === "profile" && styles.navLabelActive,
+                ]}
+              >
+                Profile
+              </Text>
+            </Pressable>
 
-          <Pressable
-            testID="nav-tab-settings"
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeTab === "settings" }}
-            onPress={() => handleSelectNavTab("settings")}
-            style={styles.navItem}
-          >
-            <Settings
-              size={20}
-              color={
-                activeTab === "settings" ? HEXTECH.gold : HEXTECH.textSecondary
-              }
-            />
-            <Text
-              style={[
-                styles.navLabel,
-                activeTab === "settings" && styles.navLabelActive,
-              ]}
+            <Pressable
+              testID="nav-tab-lobby"
+              accessibilityRole="tab"
+              accessibilityState={{
+                selected:
+                  activeTab === "play" ||
+                  activeTab === "cosmetics" ||
+                  (activeTab === "champ-select" && !inChampSelect),
+              }}
+              onPress={() => handleSelectNavTab("play")}
+              style={styles.navItem}
             >
-              Settings
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
+              <Swords
+                size={20}
+                color={
+                  activeTab === "play" || activeTab === "cosmetics"
+                    ? HEXTECH.gold
+                    : HEXTECH.textSecondary
+                }
+              />
+              <Text
+                style={[
+                  styles.navLabel,
+                  (activeTab === "play" || activeTab === "cosmetics") &&
+                    styles.navLabelActive,
+                ]}
+              >
+                Play
+              </Text>
+            </Pressable>
+
+            {inChampSelect && peekingTabs ? (
+              <Pressable
+                testID="nav-tab-champ-select"
+                accessibilityRole="button"
+                accessibilityLabel="Return to Champion Select"
+                onPress={handleReturnToChampSelect}
+                style={({ pressed }: { pressed: boolean }) => [
+                  styles.champSelectReturnBtn,
+                  pressed && styles.champSelectReturnBtnPressed,
+                ]}
+              >
+                <Swords size={16} color={HEXTECH.bg} />
+                <Text style={styles.champSelectReturnText} numberOfLines={1}>
+                  Draft
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              testID="nav-tab-social"
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === "social" }}
+              onPress={() => handleSelectNavTab("social")}
+              style={styles.navItem}
+            >
+              <View style={styles.navIconWrap}>
+                <Users
+                  size={20}
+                  color={
+                    activeTab === "social" ? HEXTECH.gold : HEXTECH.textSecondary
+                  }
+                />
+                {socialBadgeCount > 0 ? (
+                  <View testID="nav-social-badge" style={styles.navBadge}>
+                    <Text style={styles.navBadgeText}>
+                      {socialBadgeCount > 99 ? "99+" : socialBadgeCount}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text
+                style={[
+                  styles.navLabel,
+                  activeTab === "social" && styles.navLabelActive,
+                ]}
+              >
+                Social
+              </Text>
+            </Pressable>
+
+            <Pressable
+              testID="nav-tab-settings"
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === "settings" }}
+              onPress={() => handleSelectNavTab("settings")}
+              style={styles.navItem}
+            >
+              <Settings
+                size={20}
+                color={
+                  activeTab === "settings" ? HEXTECH.gold : HEXTECH.textSecondary
+                }
+              />
+              <Text
+                style={[
+                  styles.navLabel,
+                  activeTab === "settings" && styles.navLabelActive,
+                ]}
+              >
+                Settings
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
 
       {/* Global Top-Level Ready Check Overlay (pops from ANY screen) */}
       <ReadyCheckModal />
@@ -377,19 +444,31 @@ export function App(): React.JSX.Element {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+    position: "relative",
     backgroundColor: HEXTECH.bg,
     width: "100%",
     height: "100%",
   },
+  foreground: {
+    flex: 1,
+    zIndex: 1,
+    backgroundColor: "transparent",
+  },
   stage: {
     flex: 1,
     minHeight: 0,
+    backgroundColor: "transparent",
+  },
+  stageTransition: {
+    flex: 1,
+    minHeight: 0,
+    backgroundColor: "transparent",
   },
   navBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-around",
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: "rgba(9, 20, 40, 0.92)",
     borderTopWidth: 1,
     borderTopColor: HEXTECH.borderGold,
     paddingHorizontal: 6,

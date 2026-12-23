@@ -11,7 +11,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import {
   EMOTE_WHEEL_SLOTS,
   PUBLISHED_PWA_URL,
-  buildPairingUrl,
+  buildCompactPairingUrl,
   decodeSecretKey,
   decryptEnvelope,
   encryptEnvelope,
@@ -37,6 +37,7 @@ import {
 import {
   renderDashboardHtml,
   type BridgeStatusSummary,
+  type DesktopIntegrationSettings,
   type PairedDeviceSummary,
 } from "./dashboard-ui.js";
 import { LcuDiscoveryWatcher } from "./discovery.js";
@@ -57,6 +58,7 @@ import {
   type TunnelReadyEvent,
   type TunnelStatus,
 } from "./tunnel.js";
+import { setWindowsStartupRegistry } from "./windows-integration.js";
 
 export interface PairedDeviceRecord {
   deviceId: string;
@@ -75,6 +77,9 @@ export interface BridgeConfig {
   leagueInstallDir?: string;
   autoAccept: boolean;
   autoAcceptDelayMs: number;
+  firstRunCompleted: boolean;
+  runOnWindowsStartup: boolean;
+  autoOpenWithLeague: boolean;
   pairedDevices: PairedDeviceRecord[];
   sessionCredentials?: PersistedSessionCredentials;
 }
@@ -94,6 +99,8 @@ export interface DesktopBridgeOptions {
   autoAcceptDelayMs?: number;
   enableTunnel?: boolean;
   tunnelOptions?: Partial<TunnelOptions>;
+  startupRegistrySetter?: typeof setWindowsStartupRegistry;
+  loginReadinessIntervalMs?: number;
 }
 
 interface LanPeerSession {
@@ -124,6 +131,7 @@ interface EncryptedReplyTarget {
 
 const DEFAULT_LAN_PORT = 47820;
 const DEFAULT_AUTO_ACCEPT_DELAY_MS = 1500;
+const DEFAULT_LOGIN_READINESS_INTERVAL_MS = 2500;
 const MAX_HTTP_BODY_BYTES = 1024 * 1024; // 1 MiB
 const RELAY_RECONNECT_BASE_MS = 1000;
 const RELAY_RECONNECT_MAX_MS = 15_000;
@@ -147,6 +155,9 @@ function createDefaultConfig(): BridgeConfig {
   return {
     autoAccept: false,
     autoAcceptDelayMs: DEFAULT_AUTO_ACCEPT_DELAY_MS,
+    firstRunCompleted: false,
+    runOnWindowsStartup: false,
+    autoOpenWithLeague: true,
     pairedDevices: [],
   };
 }
@@ -173,6 +184,18 @@ export function loadBridgeConfig(configPath?: string): BridgeConfig {
     const config: BridgeConfig = {
       autoAccept: Boolean(parsed.autoAccept),
       autoAcceptDelayMs: clampDelayMs(parsed.autoAcceptDelayMs),
+      firstRunCompleted:
+        typeof parsed.firstRunCompleted === "boolean"
+          ? parsed.firstRunCompleted
+          : false,
+      runOnWindowsStartup:
+        typeof parsed.runOnWindowsStartup === "boolean"
+          ? parsed.runOnWindowsStartup
+          : false,
+      autoOpenWithLeague:
+        typeof parsed.autoOpenWithLeague === "boolean"
+          ? parsed.autoOpenWithLeague
+          : true,
       pairedDevices: [],
     };
 
@@ -254,37 +277,79 @@ export function saveBridgeConfig(config: BridgeConfig, configPath?: string): voi
   }
 }
 
-function isPrivateLanIpv4(ip: string): boolean {
-  if (ip.startsWith("192.168.")) return true;
-  if (ip.startsWith("10.")) return true;
+const VIRTUAL_INTERFACE_NAME_RE =
+  /(vethernet|wsl|hyper-v|virtualbox|vbox|vmware|vmnet|docker|br-|veth|virbr|tailscale|zerotier|loopback|npcap|hamachi|radmin|tun\d*|tap\d*)/i;
+
+function isRfc1918ClassB(ip: string): boolean {
   const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
-  if (parts.length === 4 && parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) {
-    return true;
-  }
+  return parts.length === 4 && parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31;
+}
+
+function isVirtualLanIp(ip: string): boolean {
+  if (ip.startsWith("192.168.56.")) return true; // VirtualBox Host-Only
+  if (isRfc1918ClassB(ip)) return true; // WSL / Hyper-V / Docker default bridges
   return false;
+}
+
+function isPreferredRealLanIp(ip: string, ifaceName: string): boolean {
+  if (VIRTUAL_INTERFACE_NAME_RE.test(ifaceName)) return false;
+  if (ip.startsWith("192.168.56.")) return false;
+  return ip.startsWith("192.168.") || ip.startsWith("10.");
+}
+
+function scoreLanCandidate(ip: string, ifaceName: string): number {
+  const virtualName = VIRTUAL_INTERFACE_NAME_RE.test(ifaceName);
+  if (!virtualName && ip.startsWith("192.168.") && !ip.startsWith("192.168.56.")) {
+    return 0;
+  }
+  if (!virtualName && ip.startsWith("10.")) {
+    return 1;
+  }
+  if (!virtualName && !isVirtualLanIp(ip)) {
+    return 2;
+  }
+  if (!virtualName && isRfc1918ClassB(ip)) {
+    return 3;
+  }
+  return 4;
 }
 
 export function detectLanIpv4Addresses(): string[] {
   const interfaces = os.networkInterfaces();
-  const found = new Set<string>();
+  const bestByIp = new Map<string, { ip: string; ifaceName: string; score: number; preferredReal: boolean }>();
 
-  for (const entries of Object.values(interfaces)) {
+  for (const [ifaceName, entries] of Object.entries(interfaces)) {
     if (!entries) continue;
     for (const entry of entries) {
       const family = String(entry.family);
       if (family !== "IPv4" && family !== "4") continue;
       if (entry.internal) continue;
       if (!entry.address || entry.address.startsWith("169.254.")) continue;
-      found.add(entry.address);
+
+      const score = scoreLanCandidate(entry.address, ifaceName);
+      const preferredReal = isPreferredRealLanIp(entry.address, ifaceName);
+      const existing = bestByIp.get(entry.address);
+      if (!existing || score < existing.score) {
+        bestByIp.set(entry.address, {
+          ip: entry.address,
+          ifaceName,
+          score,
+          preferredReal,
+        });
+      }
     }
   }
 
-  return Array.from(found).sort((a, b) => {
-    const aPriv = isPrivateLanIpv4(a) ? 0 : 1;
-    const bPriv = isPrivateLanIpv4(b) ? 0 : 1;
-    if (aPriv !== bPriv) return aPriv - bPriv;
-    return a.localeCompare(b);
-  });
+  const all = Array.from(bestByIp.values());
+  const realLan = all.filter((item) => item.preferredReal);
+  const candidates = realLan.length > 0 ? realLan : all;
+
+  return candidates
+    .sort((a, b) => {
+      if (a.score !== b.score) return a.score - b.score;
+      return a.ip.localeCompare(b.ip);
+    })
+    .map((item) => item.ip);
 }
 
 function rawDataToString(data: RawData): string {
@@ -597,6 +662,7 @@ export class DesktopBridge extends EventEmitter {
   private stateSeq = 0;
   private autoAcceptTimer: ReturnType<typeof setTimeout> | null = null;
   private autoAcceptFiredForCurrentPopup = false;
+  private loginReadinessTimer: ReturnType<typeof setInterval> | null = null;
 
   private started = false;
   private stopped = false;
@@ -951,10 +1017,12 @@ export class DesktopBridge extends EventEmitter {
     if (method === "GET" && urlPath === "/api/qr.svg") {
       const svg = await QRCode.toString(this.getPairingUrl(), {
         type: "svg",
-        margin: 2,
+        errorCorrectionLevel: "L",
+        margin: 4,
+        width: 360,
         color: {
-          dark: "#010A13",
-          light: "#F0E6D2",
+          dark: "#000000",
+          light: "#FFFFFF",
         },
       });
       res.writeHead(200, {
@@ -963,6 +1031,32 @@ export class DesktopBridge extends EventEmitter {
         "Content-Length": Buffer.byteLength(svg, "utf8"),
       });
       res.end(svg);
+      return;
+    }
+
+    if (method === "POST" && urlPath === "/api/settings/desktop-integration") {
+      const body = await readJsonBody(req);
+      const update: {
+        firstRunCompleted?: boolean;
+        runOnWindowsStartup?: boolean;
+        autoOpenWithLeague?: boolean;
+      } = {};
+      if (typeof body.firstRunCompleted === "boolean") {
+        update.firstRunCompleted = body.firstRunCompleted;
+      }
+      if (typeof body.runOnWindowsStartup === "boolean") {
+        update.runOnWindowsStartup = body.runOnWindowsStartup;
+      }
+      if (typeof body.autoOpenWithLeague === "boolean") {
+        update.autoOpenWithLeague = body.autoOpenWithLeague;
+      }
+      const result = await this.setDesktopIntegration(update);
+      sendJson(res, result.ok ? 200 : 500, {
+        ok: result.ok,
+        desktopIntegration: result.desktopIntegration,
+        ...(result.error ? { error: result.error } : {}),
+        status: this.getStatus(),
+      });
       return;
     }
 
@@ -2128,6 +2222,112 @@ export class DesktopBridge extends EventEmitter {
     }
   }
 
+  private clearLoginReadinessTimer(): void {
+    if (this.loginReadinessTimer) {
+      clearInterval(this.loginReadinessTimer);
+      this.loginReadinessTimer = null;
+    }
+  }
+
+  private startLoginReadinessPolling(client: LcuClient): void {
+    this.clearLoginReadinessTimer();
+    if (
+      this.stopped ||
+      this.lcuClient !== client ||
+      !client.isConnected() ||
+      this.lastSummonerName !== null
+    ) {
+      return;
+    }
+
+    const intervalMs =
+      this.options.loginReadinessIntervalMs ??
+      DEFAULT_LOGIN_READINESS_INTERVAL_MS;
+    let inFlight = false;
+
+    const timer = setInterval(() => {
+      if (
+        this.stopped ||
+        this.lcuClient !== client ||
+        !client.isConnected() ||
+        this.lastSummonerName !== null
+      ) {
+        this.clearLoginReadinessTimer();
+        return;
+      }
+      if (inFlight) return;
+      inFlight = true;
+      void client
+        .getCurrentSummoner()
+        .then((summoner) => {
+          if (
+            this.stopped ||
+            this.lcuClient !== client ||
+            !summoner
+          ) {
+            return;
+          }
+          const name = summoner.gameName
+            ? `${summoner.gameName}${summoner.tagLine ? `#${summoner.tagLine}` : ""}`
+            : summoner.displayName;
+          if (name) {
+            this.lastSummonerName = name;
+            this.clearLoginReadinessTimer();
+            void this.pushFullSnapshotToPeers();
+          }
+        })
+        .catch(() => {
+          // Riot Client still finishing login; retry on next tick
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, intervalMs);
+
+    timer.unref?.();
+    this.loginReadinessTimer = timer;
+  }
+
+  async pushFullSnapshotToPeers(): Promise<void> {
+    if (this.stopped) return;
+    const hasAuthenticatedLanPeers = Array.from(this.lanPeers.values()).some(
+      (p) => p.authenticated
+    );
+    const hasRelayPeers =
+      this.relayWs !== null &&
+      this.relayWs.readyState === WebSocket.OPEN &&
+      this.relayConnected &&
+      (this.connectedRelayPeers > 0 || this.relayPeers.size > 0);
+
+    if (!hasAuthenticatedLanPeers && !hasRelayPeers) {
+      return;
+    }
+
+    this.stateSeq += 1;
+    const snapshot = await this.getFullStateSnapshot();
+    if (this.stopped) return;
+    this.broadcastToPeers({
+      kind: "state.snapshot",
+      snapshot,
+    });
+  }
+
+  private async handleLcuBecameConnected(client: LcuClient): Promise<void> {
+    if (this.stopped || this.lcuClient !== client || !client.isConnected()) {
+      return;
+    }
+    await this.refreshCachedLcuMeta(client);
+    if (this.stopped || this.lcuClient !== client || !client.isConnected()) {
+      return;
+    }
+    await this.pushFullSnapshotToPeers();
+    if (this.lcuClient === client && this.lastSummonerName === null) {
+      this.startLoginReadinessPolling(client);
+    } else {
+      this.clearLoginReadinessTimer();
+    }
+  }
+
   private handleLcuEvent(payload: WampEventPayload): void {
     if (
       payload.uri === "/lol-gameflow/v1/gameflow-phase" &&
@@ -2140,17 +2340,23 @@ export class DesktopBridge extends EventEmitter {
       }
     }
 
+    let summonerJustLoggedIn = false;
     if (
       payload.uri === "/lol-summoner/v1/current-summoner" &&
       payload.data &&
       typeof payload.data === "object"
     ) {
+      const hadSummoner = this.lastSummonerName !== null;
       const rec = payload.data as Record<string, unknown>;
       if (typeof rec.gameName === "string" && rec.gameName.length > 0) {
         const tag = typeof rec.tagLine === "string" && rec.tagLine.length > 0 ? `#${rec.tagLine}` : "";
         this.lastSummonerName = `${rec.gameName}${tag}`;
-      } else if (typeof rec.displayName === "string") {
+      } else if (typeof rec.displayName === "string" && rec.displayName.length > 0) {
         this.lastSummonerName = rec.displayName;
+      }
+      if (!hadSummoner && this.lastSummonerName !== null) {
+        summonerJustLoggedIn = true;
+        this.clearLoginReadinessTimer();
       }
     }
 
@@ -2161,6 +2367,10 @@ export class DesktopBridge extends EventEmitter {
       stateSeq: this.stateSeq,
       event: payload,
     });
+
+    if (summonerJustLoggedIn) {
+      void this.pushFullSnapshotToPeers();
+    }
 
     // On-PC Auto-Accept Engine
     if (payload.uri === "/lol-matchmaking/v1/ready-check") {
@@ -2205,6 +2415,7 @@ export class DesktopBridge extends EventEmitter {
 
   private disconnectLcuClient(): void {
     this.clearAutoAcceptTimer();
+    this.clearLoginReadinessTimer();
     this.autoAcceptFiredForCurrentPopup = false;
 
     if (this.lcuClient) {
@@ -2225,6 +2436,8 @@ export class DesktopBridge extends EventEmitter {
     this.lcuClient = client;
     this.lcuCredentials = { ...credentials };
 
+    let initialSyncPromise: Promise<void> | null = null;
+
     client.on("event", (payload: WampEventPayload) => {
       if (this.lcuClient !== client) return;
       this.handleLcuEvent(payload);
@@ -2233,19 +2446,27 @@ export class DesktopBridge extends EventEmitter {
     client.on("connected", () => {
       if (this.lcuClient !== client) return;
       this.broadcastBridgeStatus();
-      void this.refreshCachedLcuMeta(client);
+      const syncPromise = this.handleLcuBecameConnected(client);
+      if (!initialSyncPromise) {
+        initialSyncPromise = syncPromise;
+      }
     });
 
     client.on("disconnected", () => {
       if (this.lcuClient !== client) return;
       this.clearAutoAcceptTimer();
+      this.clearLoginReadinessTimer();
       this.autoAcceptFiredForCurrentPopup = false;
       this.broadcastBridgeStatus();
     });
 
     try {
       await client.connect();
-      await this.refreshCachedLcuMeta(client);
+      if (initialSyncPromise) {
+        await initialSyncPromise;
+      } else if (this.lcuClient === client) {
+        await this.handleLcuBecameConnected(client);
+      }
     } catch {
       // LcuClient auto-reconnects or discovery watcher will retry
     }
@@ -2312,7 +2533,16 @@ export class DesktopBridge extends EventEmitter {
 
     watcher.on("found", (creds: LcuCredentials) => {
       if (this.discoveryWatcher !== watcher || this.isMockLcu) return;
+      const wasOffline = !this.isLcuConnected();
       void this.connectLcuClient(creds);
+      const totalConnectedPeers = this.lanPeers.size + this.connectedRelayPeers;
+      if (
+        wasOffline &&
+        this.config.autoOpenWithLeague &&
+        totalConnectedPeers === 0
+      ) {
+        this.emit("autoActivate", this.getDashboardUrl());
+      }
     });
 
     watcher.on("lost", () => {
@@ -2411,16 +2641,14 @@ export class DesktopBridge extends EventEmitter {
   getLanWsUrls(): string[] {
     const port = this.actualLanPort || (this.options.lanPort ?? DEFAULT_LAN_PORT);
     const ips = detectLanIpv4Addresses();
-    const localUrls =
-      ips.length === 0
-        ? [`ws://127.0.0.1:${port}/ws`]
-        : ips.map((ip) => `ws://${ip}:${port}/ws`);
+    const primaryLanUrl =
+      ips.length > 0 ? `ws://${ips[0]}:${port}/ws` : `ws://127.0.0.1:${port}/ws`;
 
     const tunnelStatus = this.getTunnelStatus();
     if (tunnelStatus.status === "ready" && tunnelStatus.wssUrl) {
-      return [tunnelStatus.wssUrl, ...localUrls];
+      return [tunnelStatus.wssUrl, primaryLanUrl];
     }
-    return localUrls;
+    return [primaryLanUrl];
   }
 
   getPairingPayload(): PairingPayload {
@@ -2439,7 +2667,7 @@ export class DesktopBridge extends EventEmitter {
   }
 
   getPairingUrl(): string {
-    return buildPairingUrl(this.getPairingPayload());
+    return buildCompactPairingUrl(this.getPairingPayload());
   }
 
   async getFullStateSnapshot(): Promise<FullStateSnapshot> {
@@ -2470,6 +2698,58 @@ export class DesktopBridge extends EventEmitter {
     return snapshot;
   }
 
+  getDesktopIntegration(): DesktopIntegrationSettings {
+    return {
+      firstRunCompleted: this.config.firstRunCompleted,
+      runOnWindowsStartup: this.config.runOnWindowsStartup,
+      autoOpenWithLeague: this.config.autoOpenWithLeague,
+    };
+  }
+
+  async setDesktopIntegration(update: {
+    firstRunCompleted?: boolean;
+    runOnWindowsStartup?: boolean;
+    autoOpenWithLeague?: boolean;
+  }): Promise<{
+    ok: boolean;
+    desktopIntegration: DesktopIntegrationSettings;
+    registryApplied?: boolean;
+    error?: string;
+  }> {
+    if (typeof update.firstRunCompleted === "boolean") {
+      this.config.firstRunCompleted = update.firstRunCompleted;
+    }
+    if (typeof update.autoOpenWithLeague === "boolean") {
+      this.config.autoOpenWithLeague = update.autoOpenWithLeague;
+    }
+
+    let registryApplied: boolean | undefined;
+    let error: string | undefined;
+    let ok = true;
+
+    if (typeof update.runOnWindowsStartup === "boolean") {
+      const setter =
+        this.options.startupRegistrySetter ?? setWindowsStartupRegistry;
+      const res = await setter(update.runOnWindowsStartup);
+      registryApplied = res.applied;
+      if (res.ok) {
+        this.config.runOnWindowsStartup = update.runOnWindowsStartup;
+      } else {
+        ok = false;
+        error = res.error ?? "Failed to update Windows startup setting";
+      }
+    }
+
+    this.persistConfig();
+
+    return {
+      ok,
+      desktopIntegration: this.getDesktopIntegration(),
+      ...(registryApplied !== undefined ? { registryApplied } : {}),
+      ...(error ? { error } : {}),
+    };
+  }
+
   getStatus(): BridgeStatusSummary {
     const connectedLanPeers = this.lanPeers.size;
     const pairedDevices: PairedDeviceSummary[] = this.config.pairedDevices.map(
@@ -2479,6 +2759,7 @@ export class DesktopBridge extends EventEmitter {
         pairedAt: d.pairedAt,
       })
     );
+    const desktopIntegration = this.getDesktopIntegration();
 
     return {
       bridgeName: this.bridgeName,
@@ -2503,6 +2784,10 @@ export class DesktopBridge extends EventEmitter {
       totalConnectedPeers: connectedLanPeers + this.connectedRelayPeers,
       pairedDevices,
       settings: { ...this.settings },
+      firstRunCompleted: desktopIntegration.firstRunCompleted,
+      runOnWindowsStartup: desktopIntegration.runOnWindowsStartup,
+      autoOpenWithLeague: desktopIntegration.autoOpenWithLeague,
+      desktopIntegration,
       platform: process.platform,
       uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
     };
@@ -2646,6 +2931,7 @@ export class DesktopBridge extends EventEmitter {
     this.started = false;
 
     this.clearAutoAcceptTimer();
+    this.clearLoginReadinessTimer();
     this.stopDiscoveryWatcher();
     this.disconnectLcuClient();
     this.disconnectRelaySocket();

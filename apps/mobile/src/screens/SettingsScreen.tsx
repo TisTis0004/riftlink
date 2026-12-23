@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -6,101 +6,51 @@ import {
   StyleSheet,
   Switch,
   Text,
-  TextInput,
   View,
 } from "react-native";
 import {
   Bell,
-  Check,
-  Database,
-  FolderOpen,
   Laptop,
   LogOut,
   RefreshCw,
-  Save,
-  ShieldAlert,
-  Smartphone,
   Vibrate,
   Volume2,
-  Wifi,
   Zap,
 } from "lucide-react";
 import { HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
 import { useRiftStore } from "../state/store";
-import { useAssetsStore } from "../state/assets-store";
 import { InstallAppBanner } from "../components/InstallAppBanner";
 
 const TINT = {
-  bgInput: "#050E1B",
+  cardGlass: "rgba(9, 20, 40, 0.84)",
+  elevatedGlass: "rgba(15, 31, 56, 0.82)",
   cyanSoft: "rgba(10, 200, 185, 0.14)",
-  dangerBorder: "rgba(232, 64, 87, 0.45)",
+  dangerBorder: "rgba(232, 64, 87, 0.42)",
 } as const;
 
-const DELAY_OPTIONS: Array<{ label: string; ms: number }> = [
-  { label: "Instant (0ms)", ms: 0 },
+const DELAY_OPTIONS: ReadonlyArray<{ label: string; ms: number }> = [
+  { label: "Instant", ms: 0 },
   { label: "0.5s", ms: 500 },
   { label: "1.5s", ms: 1500 },
-  { label: "3.0s", ms: 3000 },
+  { label: "3s", ms: 3000 },
 ];
-
-const INSTALL_PATH_PRESETS = [
-  "C:\\Riot Games\\League of Legends",
-  "D:\\Games\\League of Legends",
-];
-
-function formatHop1Label(connectionMode: string): {
-  label: string;
-  color: string;
-} {
-  const mode = String(connectionMode || "").toLowerCase();
-  if (mode === "lan") {
-    return { label: "LAN Direct", color: HEXTECH.cyan };
-  }
-  if (mode === "relay") {
-    return { label: "E2EE Relay", color: HEXTECH.gold };
-  }
-  if (mode === "connecting" || mode === "reconnecting") {
-    return { label: "Connecting", color: HEXTECH.amber };
-  }
-  return { label: "Disconnected", color: HEXTECH.crimson };
-}
 
 export function SettingsScreen(): React.JSX.Element {
   const bridgeName = useRiftStore((s) => s.bridgeName);
   const pairingPayload = useRiftStore((s) => s.pairingPayload);
-  const connectionMode = useRiftStore((s) => s.connectionMode);
-  const latencyMs = useRiftStore((s) => s.latencyMs);
-  const lcuConnected = useRiftStore((s) => s.lcuConnected);
-  const isMockLcu = useRiftStore((s) => s.isMockLcu);
-  const lcuDiscoverySource = useRiftStore((s) => s.lcuDiscoverySource);
-  const gameflowPhase = useRiftStore((s) => s.gameflowPhase);
   const settings = useRiftStore((s) => s.settings);
   const hapticsEnabled = useRiftStore((s) => s.hapticsEnabled);
   const soundEnabled = useRiftStore((s) => s.soundEnabled);
 
   const setAutoAccept = useRiftStore((s) => s.setAutoAccept);
-  const setLeagueInstallDir = useRiftStore((s) => s.setLeagueInstallDir);
   const setHapticsEnabled = useRiftStore((s) => s.setHapticsEnabled);
   const setSoundEnabled = useRiftStore((s) => s.setSoundEnabled);
   const resyncFullState = useRiftStore((s) => s.resyncFullState);
   const disconnectAndUnpair = useRiftStore((s) => s.disconnectAndUnpair);
   const pushToast = useRiftStore((s) => s.pushToast);
 
-  const version = useAssetsStore((s) => s.version);
-  const hydrated = useAssetsStore((s) => s.hydrated);
-  const hydrate = useAssetsStore((s) => s.hydrate);
-
-  const [installDirInput, setInstallDirInput] = useState(
-    settings.leagueInstallDir ?? ""
-  );
-  const [savingDir, setSavingDir] = useState(false);
   const [savingAutoAccept, setSavingAutoAccept] = useState(false);
-  const [refreshingCdn, setRefreshingCdn] = useState(false);
-  const [resyncing, setResyncing] = useState(false);
-
-  useEffect(() => {
-    setInstallDirInput(settings.leagueInstallDir ?? "");
-  }, [settings.leagueInstallDir]);
+  const [refreshing, setRefreshing] = useState(false);
 
   const handleToggleAutoAccept = useCallback(async () => {
     setSavingAutoAccept(true);
@@ -123,39 +73,13 @@ export function SettingsScreen(): React.JSX.Element {
     [setAutoAccept, settings.autoAccept]
   );
 
-  const handleSaveInstallDir = useCallback(async () => {
-    setSavingDir(true);
-    try {
-      const cleaned = installDirInput.trim();
-      await setLeagueInstallDir(cleaned.length > 0 ? cleaned : null);
-      pushToast?.(
-        cleaned.length > 0
-          ? "Saved Windows League install path"
-          : "Cleared custom League install path",
-        "success"
-      );
-    } finally {
-      setSavingDir(false);
-    }
-  }, [installDirInput, pushToast, setLeagueInstallDir]);
-
-  const handleRefreshCdn = useCallback(async () => {
-    setRefreshingCdn(true);
-    try {
-      await hydrate(true);
-      pushToast?.("Refreshed Data Dragon & CommunityDragon catalog", "success");
-    } finally {
-      setRefreshingCdn(false);
-    }
-  }, [hydrate, pushToast]);
-
-  const handleForceResync = useCallback(async () => {
-    setResyncing(true);
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
     try {
       await resyncFullState();
-      pushToast?.("Synced full LCU state from desktop bridge", "info");
+      pushToast?.("Refreshed from your PC", "info");
     } finally {
-      setResyncing(false);
+      setRefreshing(false);
     }
   }, [pushToast, resyncFullState]);
 
@@ -163,19 +87,8 @@ export function SettingsScreen(): React.JSX.Element {
     disconnectAndUnpair();
   }, [disconnectAndUnpair]);
 
-  const hop1 = formatHop1Label(connectionMode);
-  const hop2Label = lcuConnected
-    ? isMockLcu
-      ? "Mock LCU"
-      : "LCU Connected"
-    : "Waiting for League";
-  const hop2Color = lcuConnected
-    ? isMockLcu
-      ? HEXTECH.gold
-      : HEXTECH.cyan
-    : HEXTECH.crimson;
-  const resolvedBridgeName =
-    bridgeName || pairingPayload?.bridgeName || "RiftLink Desktop Bridge";
+  const connectedPcName =
+    bridgeName || pairingPayload?.bridgeName || "My Gaming PC";
 
   return (
     <ScrollView
@@ -184,11 +97,11 @@ export function SettingsScreen(): React.JSX.Element {
       keyboardShouldPersistTaps="handled"
       testID="settings-screen"
     >
-      {/* 1. Matchmaking Automation Card */}
-      <View style={[styles.card, styles.automationCard]}>
+      {/* 1. Auto-Accept Matches */}
+      <View style={[styles.card, styles.featuredCard]}>
         <View style={styles.cardHeader}>
           <Zap size={18} color={HEXTECH.gold} />
-          <Text style={styles.cardTitle}>MATCHMAKING AUTOMATION</Text>
+          <Text style={styles.cardTitle}>AUTO-ACCEPT MATCHES</Text>
           {savingAutoAccept ? (
             <ActivityIndicator size="small" color={HEXTECH.gold} />
           ) : null}
@@ -196,9 +109,9 @@ export function SettingsScreen(): React.JSX.Element {
 
         <View style={styles.toggleRow}>
           <View style={styles.toggleTextCol}>
-            <Text style={styles.settingTitle}>Auto-Accept Matches</Text>
+            <Text style={styles.settingTitle}>Auto-Accept Ready Check</Text>
             <Text style={styles.settingSubtitle}>
-              Runs directly on your Windows PC so matches accept even if your phone locks.
+              Automatically accepts matches on your PC even when your phone screen is off.
             </Text>
           </View>
           <Switch
@@ -212,7 +125,7 @@ export function SettingsScreen(): React.JSX.Element {
         </View>
 
         <View style={styles.delaySection}>
-          <Text style={styles.fieldLabel}>AUTO-ACCEPT DELAY</Text>
+          <Text style={styles.fieldLabel}>ACCEPT DELAY</Text>
           <View style={styles.delayPillRow}>
             {DELAY_OPTIONS.map((opt) => {
               const active = settings.autoAcceptDelayMs === opt.ms;
@@ -244,11 +157,11 @@ export function SettingsScreen(): React.JSX.Element {
         </View>
       </View>
 
-      {/* 2. Alerts & Feedback Card */}
+      {/* 2. Sound & Vibration */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>
           <Bell size={18} color={HEXTECH.cyan} />
-          <Text style={styles.cardTitle}>ALERTS & FEEDBACK</Text>
+          <Text style={styles.cardTitle}>SOUND &amp; VIBRATION</Text>
         </View>
 
         <View style={styles.toggleRow}>
@@ -256,9 +169,9 @@ export function SettingsScreen(): React.JSX.Element {
             <Vibrate size={18} color={HEXTECH.gold} />
           </View>
           <View style={styles.toggleTextCol}>
-            <Text style={styles.settingTitle}>Haptic Vibration</Text>
+            <Text style={styles.settingTitle}>Vibration</Text>
             <Text style={styles.settingSubtitle}>
-              Tactile pulse on Ready Check, lock-in, and match found events.
+              Vibrate when a match is found or a turn starts.
             </Text>
           </View>
           <Switch
@@ -267,7 +180,7 @@ export function SettingsScreen(): React.JSX.Element {
             trackColor={{ false: HEXTECH.surfaceElevated, true: HEXTECH.borderGold }}
             thumbColor={hapticsEnabled ? HEXTECH.gold : HEXTECH.textSecondary}
             testID="haptics-toggle"
-            accessibilityLabel="Haptic Vibration"
+            accessibilityLabel="Vibration"
           />
         </View>
 
@@ -278,9 +191,9 @@ export function SettingsScreen(): React.JSX.Element {
             <Volume2 size={18} color={HEXTECH.cyan} />
           </View>
           <View style={styles.toggleTextCol}>
-            <Text style={styles.settingTitle}>Match Found Sound Chime</Text>
+            <Text style={styles.settingTitle}>Match Found Sound</Text>
             <Text style={styles.settingSubtitle}>
-              Play an audible Hextech chime when a Ready Check pops.
+              Play a sound alert when Ready Check pops.
             </Text>
           </View>
           <Switch
@@ -289,208 +202,64 @@ export function SettingsScreen(): React.JSX.Element {
             trackColor={{ false: HEXTECH.surfaceElevated, true: HEXTECH.cyanDark }}
             thumbColor={soundEnabled ? HEXTECH.cyan : HEXTECH.textSecondary}
             testID="sound-toggle"
-            accessibilityLabel="Match Found Sound Chime"
+            accessibilityLabel="Match Found Sound"
           />
         </View>
       </View>
 
-      {/* 3. Windows Desktop Bridge Configuration Card */}
-      <View style={styles.card}>
-        <View style={styles.cardHeader}>
-          <Laptop size={18} color={HEXTECH.gold} />
-          <Text style={styles.cardTitle}>WINDOWS DESKTOP BRIDGE</Text>
-        </View>
-
-        <View style={styles.bridgeInfoGrid}>
-          <View style={styles.bridgeInfoRow}>
-            <Text style={styles.infoKey}>Bridge PC</Text>
-            <Text style={styles.infoVal} numberOfLines={1}>
-              {resolvedBridgeName}
-            </Text>
-          </View>
-
-          <View style={styles.bridgeInfoRow}>
-            <Text style={styles.infoKey}>Hop 1 (Phone → PC)</Text>
-            <View style={styles.statusChipRow}>
-              <Wifi size={13} color={hop1.color} />
-              <Text style={[styles.statusChipText, { color: hop1.color }]}>
-                {hop1.label}
-                {typeof latencyMs === "number" ? ` • ${latencyMs}ms` : ""}
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.bridgeInfoRow}>
-            <Text style={styles.infoKey}>Hop 2 (PC → League)</Text>
-            <View style={styles.statusChipRow}>
-              <Smartphone size={13} color={hop2Color} />
-              <Text style={[styles.statusChipText, { color: hop2Color }]}>
-                {hop2Label}
-                {lcuDiscoverySource ? ` (${lcuDiscoverySource})` : ""}
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.bridgeInfoRow}>
-            <Text style={styles.infoKey}>Gameflow Phase</Text>
-            <Text style={styles.phaseVal}>{gameflowPhase}</Text>
-          </View>
-        </View>
-
-        <View style={styles.divider} />
-
-        {/* Windows League Install Path Override */}
-        <View style={styles.installDirSection}>
-          <View style={styles.installDirLabelRow}>
-            <FolderOpen size={15} color={HEXTECH.gold} />
-            <Text style={styles.fieldLabel}>
-              WINDOWS LEAGUE INSTALL PATH OVERRIDE
-            </Text>
-          </View>
-          <Text style={styles.settingSubtitle}>
-            Optional fallback if League is installed on a custom drive and lockfile discovery needs a hint.
-          </Text>
-
-          <TextInput
-            value={installDirInput}
-            onChangeText={setInstallDirInput}
-            placeholder="C:\Riot Games\League of Legends"
-            placeholderTextColor={HEXTECH.textMuted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={styles.pathInput}
-            testID="league-install-dir-input"
-            accessibilityLabel="Windows League Install Path"
-          />
-
-          <View style={styles.presetRow}>
-            {INSTALL_PATH_PRESETS.map((preset) => (
-              <Pressable
-                key={preset}
-                onPress={() => setInstallDirInput(preset)}
-                style={({ pressed }: { pressed: boolean }) => [
-                  styles.presetChip,
-                  pressed && styles.pressedOpacity,
-                ]}
-              >
-                <Text style={styles.presetChipText} numberOfLines={1}>
-                  {preset}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-
-          <Pressable
-            onPress={() => void handleSaveInstallDir()}
-            disabled={savingDir}
-            style={({ pressed }: { pressed: boolean }) => [
-              styles.savePathBtn,
-              pressed && styles.pressedOpacity,
-            ]}
-            testID="save-install-dir-btn"
-            accessibilityRole="button"
-          >
-            {savingDir ? (
-              <ActivityIndicator size="small" color={HEXTECH.bg} />
-            ) : (
-              <Save size={16} color={HEXTECH.bg} />
-            )}
-            <Text style={styles.savePathBtnText}>
-              {savingDir ? "SAVING..." : "SAVE INSTALL PATH"}
-            </Text>
-          </Pressable>
-        </View>
-      </View>
-
-      {/* 4. CDN Assets Card */}
-      <View style={styles.card}>
-        <View style={styles.cardHeader}>
-          <Database size={18} color={HEXTECH.cyan} />
-          <Text style={styles.cardTitle}>CDN ASSETS & GAME DATA</Text>
-        </View>
-
-        <View style={styles.cdnMetaRow}>
-          <View style={styles.cdnMetaCol}>
-            <Text style={styles.settingTitle}>Data Dragon Patch v{version}</Text>
-            <View style={styles.cdnBadgeRow}>
-              <Check size={13} color={hydrated ? HEXTECH.cyan : HEXTECH.gold} />
-              <Text
-                style={[
-                  styles.cdnStatusText,
-                  { color: hydrated ? HEXTECH.cyan : HEXTECH.gold },
-                ]}
-              >
-                {hydrated
-                  ? "Live Data Dragon & CommunityDragon Hydrated"
-                  : "Offline Baseline Catalog Active"}
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        <Pressable
-          onPress={() => void handleRefreshCdn()}
-          disabled={refreshingCdn}
-          style={({ pressed }: { pressed: boolean }) => [
-            styles.secondaryActionBtn,
-            pressed && styles.pressedOpacity,
-          ]}
-          testID="refresh-cdn-btn"
-          accessibilityRole="button"
-        >
-          {refreshingCdn ? (
-            <ActivityIndicator size="small" color={HEXTECH.cyan} />
-          ) : (
-            <RefreshCw size={16} color={HEXTECH.cyan} />
-          )}
-          <Text style={styles.secondaryActionBtnText}>
-            {refreshingCdn ? "Refreshing Catalog..." : "Refresh CDN Catalog"}
-          </Text>
-        </Pressable>
-      </View>
-
-      {/* 5. Install on Phone & Share with Friends */}
+      {/* 3. App & Sharing */}
       <InstallAppBanner variant="full" />
 
-      {/* 6. Session & Danger Zone */}
-      <View style={[styles.card, styles.dangerCard]}>
+      {/* 4. PC Connection */}
+      <View style={[styles.card, styles.pcCard]}>
         <View style={styles.cardHeader}>
-          <ShieldAlert size={18} color={HEXTECH.crimson} />
-          <Text style={styles.cardTitle}>SESSION & DANGER ZONE</Text>
+          <Laptop size={18} color={HEXTECH.gold} />
+          <Text style={styles.cardTitle}>PC CONNECTION</Text>
         </View>
 
-        <Pressable
-          onPress={() => void handleForceResync()}
-          disabled={resyncing}
-          style={({ pressed }: { pressed: boolean }) => [
-            styles.resyncBtn,
-            pressed && styles.pressedOpacity,
-          ]}
-          testID="force-resync-btn"
-          accessibilityRole="button"
-        >
-          {resyncing ? (
-            <ActivityIndicator size="small" color={HEXTECH.gold} />
-          ) : (
-            <RefreshCw size={16} color={HEXTECH.gold} />
-          )}
-          <Text style={styles.resyncBtnText}>
-            {resyncing ? "Resyncing Full State..." : "Force Full Resync"}
+        <View style={styles.pcRow}>
+          <Text style={styles.pcLabel}>Connected PC</Text>
+          <Text style={styles.pcName} numberOfLines={1}>
+            {connectedPcName}
           </Text>
-        </Pressable>
+        </View>
 
-        <Pressable
-          onPress={handleUnpair}
-          style={({ pressed }: { pressed: boolean }) => [
-            styles.unpairBtn,
-            pressed && styles.pressedOpacity,
-          ]}
-          testID="unpair-btn"
-          accessibilityRole="button"
-        >
-          <LogOut size={18} color="#FFFFFF" />
-          <Text style={styles.unpairBtnText}>Unpair & Disconnect</Text>
-        </Pressable>
+        <View style={styles.pcActionsRow}>
+          <Pressable
+            onPress={() => void handleRefresh()}
+            disabled={refreshing}
+            style={({ pressed }: { pressed: boolean }) => [
+              styles.refreshBtn,
+              pressed && styles.pressedOpacity,
+            ]}
+            testID="force-resync-btn"
+            accessibilityRole="button"
+            accessibilityLabel="Refresh"
+          >
+            {refreshing ? (
+              <ActivityIndicator size="small" color={HEXTECH.gold} />
+            ) : (
+              <RefreshCw size={16} color={HEXTECH.gold} />
+            )}
+            <Text style={styles.refreshBtnText}>
+              {refreshing ? "Refreshing..." : "Refresh"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={handleUnpair}
+            style={({ pressed }: { pressed: boolean }) => [
+              styles.unpairBtn,
+              pressed && styles.pressedOpacity,
+            ]}
+            testID="unpair-btn"
+            accessibilityRole="button"
+            accessibilityLabel="Disconnect PC"
+          >
+            <LogOut size={16} color="#FFFFFF" />
+            <Text style={styles.unpairBtnText}>Disconnect PC</Text>
+          </Pressable>
+        </View>
       </View>
     </ScrollView>
   );
@@ -499,29 +268,29 @@ export function SettingsScreen(): React.JSX.Element {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: HEXTECH.bg,
+    backgroundColor: "transparent",
   },
   scrollContent: {
     paddingHorizontal: 14,
     paddingTop: 14,
-    paddingBottom: 42,
+    paddingBottom: 40,
     gap: 14,
     maxWidth: 680,
     width: "100%",
     alignSelf: "center",
   },
   card: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     borderRadius: RADIUS.lg,
     padding: 15,
     gap: 12,
   },
-  automationCard: {
+  featuredCard: {
     borderColor: HEXTECH.borderGold,
   },
-  dangerCard: {
+  pcCard: {
     borderColor: TINT.dangerBorder,
   },
   cardHeader: {
@@ -546,7 +315,7 @@ const styles = StyleSheet.create({
     width: 38,
     height: 38,
     borderRadius: 19,
-    backgroundColor: HEXTECH.surfaceElevated,
+    backgroundColor: TINT.elevatedGlass,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     alignItems: "center",
@@ -568,7 +337,7 @@ const styles = StyleSheet.create({
   },
   delaySection: {
     gap: 8,
-    paddingTop: 4,
+    paddingTop: 8,
     borderTopWidth: 1,
     borderTopColor: HEXTECH.border,
   },
@@ -580,19 +349,18 @@ const styles = StyleSheet.create({
   },
   delayPillRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
     gap: 8,
   },
   delayPill: {
-    minHeight: TOUCH_TARGET.min,
-    paddingHorizontal: 14,
+    flex: 1,
+    minHeight: 44,
+    paddingHorizontal: 10,
     borderRadius: RADIUS.md,
-    backgroundColor: HEXTECH.surfaceElevated,
+    backgroundColor: TINT.elevatedGlass,
     borderWidth: 1,
     borderColor: HEXTECH.border,
     alignItems: "center",
     justifyContent: "center",
-    flexGrow: 1,
   },
   delayPillActive: {
     backgroundColor: TINT.cyanSoft,
@@ -610,164 +378,65 @@ const styles = StyleSheet.create({
     height: 1,
     backgroundColor: HEXTECH.border,
   },
-  bridgeInfoGrid: {
-    gap: 10,
-    backgroundColor: TINT.bgInput,
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-    borderRadius: RADIUS.md,
-    padding: 12,
-  },
-  bridgeInfoRow: {
+  pcRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    backgroundColor: TINT.elevatedGlass,
+    borderWidth: 1,
+    borderColor: HEXTECH.border,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
     gap: 10,
   },
-  infoKey: {
+  pcLabel: {
     color: HEXTECH.textSecondary,
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: "600",
   },
-  infoVal: {
+  pcName: {
     color: HEXTECH.goldLight,
-    fontSize: 13,
-    fontWeight: "700",
+    fontSize: 14,
+    fontWeight: "800",
     flexShrink: 1,
     textAlign: "right",
   },
-  statusChipRow: {
+  pcActionsRow: {
     flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
+    gap: 10,
   },
-  statusChipText: {
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  phaseVal: {
-    color: HEXTECH.gold,
-    fontSize: 12,
-    fontWeight: "800",
-  },
-  installDirSection: {
-    gap: 9,
-  },
-  installDirLabelRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  pathInput: {
-    backgroundColor: TINT.bgInput,
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-    borderRadius: RADIUS.md,
-    minHeight: TOUCH_TARGET.min,
-    paddingHorizontal: 12,
-    color: HEXTECH.text,
-    fontSize: 13,
-    fontFamily: "monospace",
-  },
-  presetRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 8,
-  },
-  presetChip: {
-    minHeight: 36,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: RADIUS.sm,
-    backgroundColor: HEXTECH.surfaceElevated,
-    borderWidth: 1,
-    borderColor: HEXTECH.border,
-    justifyContent: "center",
-  },
-  presetChipText: {
-    color: HEXTECH.textSecondary,
-    fontSize: 11,
-    fontFamily: "monospace",
-  },
-  savePathBtn: {
-    minHeight: TOUCH_TARGET.min,
-    borderRadius: RADIUS.md,
-    backgroundColor: HEXTECH.gold,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-  },
-  savePathBtnText: {
-    color: HEXTECH.bg,
-    fontSize: 13,
-    fontWeight: "900",
-    letterSpacing: 0.8,
-  },
-  cdnMetaRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-  cdnMetaCol: {
+  refreshBtn: {
     flex: 1,
-    gap: 4,
-  },
-  cdnBadgeRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  cdnStatusText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  secondaryActionBtn: {
     minHeight: TOUCH_TARGET.min,
     borderRadius: RADIUS.md,
-    backgroundColor: HEXTECH.surfaceElevated,
-    borderWidth: 1,
-    borderColor: HEXTECH.cyan,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-  },
-  secondaryActionBtnText: {
-    color: HEXTECH.cyan,
-    fontSize: 13,
-    fontWeight: "800",
-  },
-  resyncBtn: {
-    minHeight: TOUCH_TARGET.min,
-    borderRadius: RADIUS.md,
-    backgroundColor: HEXTECH.surfaceElevated,
+    backgroundColor: TINT.elevatedGlass,
     borderWidth: 1,
     borderColor: HEXTECH.borderGold,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 8,
+    gap: 7,
   },
-  resyncBtnText: {
+  refreshBtnText: {
     color: HEXTECH.gold,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "800",
   },
   unpairBtn: {
-    minHeight: TOUCH_TARGET.cta,
+    flex: 1,
+    minHeight: TOUCH_TARGET.min,
     borderRadius: RADIUS.md,
     backgroundColor: HEXTECH.crimson,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 8,
+    gap: 7,
   },
   unpairBtnText: {
     color: "#FFFFFF",
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "900",
-    letterSpacing: 0.5,
   },
   pressedOpacity: {
     opacity: 0.78,

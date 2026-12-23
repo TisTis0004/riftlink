@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
-  Animated,
   Platform,
   Pressable,
   ScrollView,
@@ -9,6 +8,7 @@ import {
   Text,
   TextInput,
   View,
+  type ViewStyle,
 } from "react-native";
 import {
   AlertTriangle,
@@ -52,6 +52,76 @@ export interface ChampSelectScreenProps {
 
 type RoleFilter = "ALL" | ChampionRole;
 
+const CHAMP_SELECT_CSS_ID = "riftlink-champ-select-fx-css";
+
+function ensureChampSelectFxStyles(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById(CHAMP_SELECT_CSS_ID)) return;
+
+  const styleEl = document.createElement("style");
+  styleEl.id = CHAMP_SELECT_CSS_ID;
+  styleEl.textContent = `
+@keyframes riftlinkTurnSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes riftlinkTurnGlow {
+  0%, 100% {
+    opacity: 0.78;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes riftlinkPhaseTransition {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.riftlink-turn-spin {
+  animation: riftlinkTurnSpin 2.6s linear infinite;
+  will-change: transform;
+}
+
+.riftlink-turn-glow {
+  animation: riftlinkTurnGlow 1.7s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .riftlink-turn-spin,
+  .riftlink-turn-glow {
+    animation: none !important;
+  }
+}
+`;
+  document.head.appendChild(styleEl);
+}
+
+const WEB_PHASE_TRANSITION_STYLE: ViewStyle | undefined =
+  Platform.OS === "web"
+    ? ({
+        animationName: "riftlinkPhaseTransition",
+        animationDuration: "200ms",
+        animationTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        animationFillMode: "both",
+      } as unknown as ViewStyle)
+    : undefined;
+
 const ROLE_TABS: ReadonlyArray<{ key: RoleFilter; label: string }> = [
   { key: "ALL", label: "All" },
   { key: "TOP", label: "Top" },
@@ -94,13 +164,14 @@ const REPORT_CATEGORIES: ReadonlyArray<{
 ];
 
 const TINT = {
+  cardGlass: "rgba(9, 20, 40, 0.86)",
+  elevatedGlass: "rgba(15, 31, 56, 0.84)",
+  dockGlass: "rgba(9, 20, 40, 0.94)",
   cyanSoft: "rgba(10, 200, 185, 0.14)",
-  cyanGlow: "rgba(10, 200, 185, 0.24)",
   goldSoft: "rgba(200, 170, 110, 0.16)",
   crimsonSoft: "rgba(232, 64, 87, 0.16)",
-  crimsonDeep: "rgba(232, 64, 87, 0.28)",
   amberSoft: "rgba(245, 158, 11, 0.18)",
-  bgSlot: "#050E1B",
+  bgSlot: "rgba(5, 14, 27, 0.9)",
 } as const;
 
 type SwapKind = "pickOrder" | "position" | "trade";
@@ -162,7 +233,6 @@ const PhaseTimerBanner: React.FC<PhaseTimerBannerProps> = React.memo(
         return;
       }
 
-      // Anchor countdown to local wall clock on each timer update to avoid PC/phone clock skew
       const anchorLocalMs = Date.now();
       let rafId: number | null = null;
       let intervalId: ReturnType<typeof setInterval> | null = null;
@@ -219,7 +289,10 @@ const PhaseTimerBanner: React.FC<PhaseTimerBannerProps> = React.memo(
         ]}
       >
         <View style={styles.phaseBannerRow}>
-          <View style={styles.phaseTitleWrap}>
+          <View
+            key={`${timer.phase}-${bannerTitle}`}
+            style={[styles.phaseTitleWrap, WEB_PHASE_TRANSITION_STYLE]}
+          >
             <View
               style={[
                 styles.phaseIndicatorDot,
@@ -345,29 +418,10 @@ export function ChampSelectScreen({
   const [reportComment, setReportComment] = useState("");
   const [submittingReport, setSubmittingReport] = useState(false);
 
-  // Pulsing highlight animation for active drafting cell
-  const activePulse = useRef(new Animated.Value(0.6)).current;
-
+  // Inject GPU CSS keyframes once on web
   useEffect(() => {
-    const anim = Animated.loop(
-      Animated.sequence([
-        Animated.timing(activePulse, {
-          toValue: 1,
-          duration: 650,
-          useNativeDriver: Platform.OS !== "web",
-        }),
-        Animated.timing(activePulse, {
-          toValue: 0.45,
-          duration: 650,
-          useNativeDriver: Platform.OS !== "web",
-        }),
-      ])
-    );
-    anim.start();
-    return () => {
-      anim.stop();
-    };
-  }, [activePulse]);
+    ensureChampSelectFxStyles();
+  }, []);
 
   // Screen Wake-Lock while in Champion Select
   useEffect(() => {
@@ -446,7 +500,7 @@ export function ChampSelectScreen({
     localMember?.championPickIntent,
   ]);
 
-  // Active actor cell IDs for board highlighting
+  // Active actor cell IDs for glowing turn ring
   const activeActionByCell = useMemo(() => {
     const map = new Map<number, ChampSelectAction>();
     for (const action of allActions) {
@@ -649,7 +703,6 @@ export function ChampSelectScreen({
       byId.set(champ.id, champ);
     }
 
-    // Ensure every ID in active pool is visible under ALL even if offline catalog doesn't list it
     if (selectedRole === "ALL") {
       for (const id of activePool) {
         if (id > 0 && !byId.has(id)) {
@@ -905,6 +958,7 @@ export function ChampSelectScreen({
     const isMe = isAlly && member.cellId === localCellId;
     const cellActiveAction = activeActionByCell.get(member.cellId);
     const isCellActive = Boolean(cellActiveAction);
+    const isBanningCell = cellActiveAction?.type === "ban";
 
     const lockedChampId = member.championId > 0 ? member.championId : 0;
     const hoveredChampId =
@@ -926,7 +980,155 @@ export function ChampSelectScreen({
       (isAlly ? `Ally ${index + 1}` : `Enemy ${index + 1}`);
     const cellSwaps = isAlly && !isMe ? (swapsByCell.get(member.cellId) ?? []) : [];
 
-    const activeBorderColor = isAlly ? HEXTECH.cyan : HEXTECH.gold;
+    const activeAccentColor = isBanningCell ? HEXTECH.crimson : HEXTECH.cyan;
+
+    const avatarNode = (
+      <View style={styles.avatarRingStage}>
+        {/* Animated Glowing Active-Turn Circular Ring */}
+        {isCellActive ? (
+          <View
+            testID={`active-turn-ring-${member.cellId}`}
+            pointerEvents="none"
+            style={[
+              styles.activeTurnRingWrap,
+              isBanningCell
+                ? styles.activeTurnRingBanFallback
+                : styles.activeTurnRingPickFallback,
+            ]}
+          >
+            {Platform.OS === "web" ? (
+              <>
+                {/* Soft pulsing outer halo */}
+                <div
+                  aria-hidden="true"
+                  className="riftlink-turn-glow"
+                  style={{
+                    position: "absolute",
+                    inset: -3,
+                    borderRadius: "50%",
+                    boxShadow: isBanningCell
+                      ? "0 0 14px 3px rgba(232, 64, 87, 0.72), 0 0 6px 1px rgba(200, 170, 110, 0.55)"
+                      : "0 0 14px 3px rgba(10, 200, 185, 0.72), 0 0 6px 1px rgba(200, 170, 110, 0.55)",
+                    pointerEvents: "none",
+                  }}
+                />
+                {/* Rotating luminous conic-gradient ring */}
+                <div
+                  aria-hidden="true"
+                  className="riftlink-turn-spin"
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    borderRadius: "50%",
+                    background: isBanningCell
+                      ? "conic-gradient(from 0deg, #E84057 0%, #C8AA6E 36%, rgba(232, 64, 87, 0.25) 62%, #E84057 100%)"
+                      : "conic-gradient(from 0deg, #0AC8B9 0%, #C8AA6E 36%, rgba(10, 200, 185, 0.25) 62%, #0AC8B9 100%)",
+                    pointerEvents: "none",
+                  }}
+                />
+              </>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Circular Champion Portrait */}
+        <View
+          style={[
+            styles.portraitCircle,
+            isMe && styles.portraitCircleSelf,
+            isCellActive && styles.portraitCircleActiveInner,
+          ]}
+        >
+          {displayChampId > 0 ? (
+            <CdnImage
+              source={service.getChampionIconUrl(displayChampId)}
+              size={38}
+              borderRadius={19}
+              alt={champMeta?.name ?? `Champion ${displayChampId}`}
+            />
+          ) : (
+            <View style={styles.emptyPortraitCircle}>
+              <Swords size={14} color={HEXTECH.textMuted} />
+            </View>
+          )}
+
+          {isHovering ? (
+            <View style={styles.hoverBadge}>
+              <Text style={styles.hoverBadgeText}>HOVER</Text>
+            </View>
+          ) : null}
+        </View>
+      </View>
+    );
+
+    const infoNode = (
+      <View
+        style={[
+          styles.teamCardInfo,
+          !isAlly && styles.teamCardInfoEnemy,
+        ]}
+      >
+        <View
+          style={[
+            styles.teamNameRow,
+            !isAlly && styles.teamNameRowEnemy,
+          ]}
+        >
+          {member.assignedPosition ? (
+            <CdnImage
+              source={service.getPositionIconUrl(member.assignedPosition)}
+              size={13}
+              resizeMode="contain"
+              alt={member.assignedPosition}
+            />
+          ) : null}
+          <Text
+            style={[
+              styles.teamPlayerName,
+              isMe && styles.teamPlayerNameSelf,
+              !isAlly && styles.teamTextRight,
+            ]}
+            numberOfLines={1}
+          >
+            {baseName}
+            {isMe ? " (YOU)" : ""}
+          </Text>
+        </View>
+
+        <Text
+          style={[
+            styles.teamChampSubtitle,
+            !isAlly && styles.teamTextRight,
+            isCellActive && { color: activeAccentColor, fontWeight: "800" },
+          ]}
+          numberOfLines={1}
+        >
+          {isCellActive
+            ? isBanningCell
+              ? "Banning..."
+              : "Picking..."
+            : champMeta?.name ??
+              (lockedChampId > 0 ? `#${lockedChampId}` : "Pending")}
+        </Text>
+
+        {isAlly ? (
+          <View style={styles.miniSpellsRow}>
+            <CdnImage
+              source={service.getSummonerSpellIconUrl(member.spell1Id)}
+              size={15}
+              borderRadius={3}
+              alt="Spell 1"
+            />
+            <CdnImage
+              source={service.getSummonerSpellIconUrl(member.spell2Id)}
+              size={15}
+              borderRadius={3}
+              alt="Spell 2"
+            />
+          </View>
+        ) : null}
+      </View>
+    );
 
     return (
       <View
@@ -935,98 +1137,22 @@ export function ChampSelectScreen({
         style={[
           styles.teamCard,
           isMe && styles.teamCardSelf,
-          isCellActive && { borderColor: activeBorderColor },
+          isCellActive && { borderColor: activeAccentColor },
         ]}
       >
-        {isCellActive ? (
-          <Animated.View
-            pointerEvents="none"
-            style={[
-              styles.activeCellGlow,
-              {
-                borderColor: activeBorderColor,
-                opacity: activePulse,
-              },
-            ]}
-          />
-        ) : null}
-
+        {/* Facing-Each-Other Symmetry: Ally [Avatar][Info], Enemy [Info][Avatar] */}
         <View style={styles.teamCardMainRow}>
-          {/* Champion Portrait */}
-          <View style={styles.portraitWrap}>
-            {displayChampId > 0 ? (
-              <CdnImage
-                source={service.getChampionIconUrl(displayChampId)}
-                size={36}
-                borderRadius={6}
-                alt={champMeta?.name ?? `Champion ${displayChampId}`}
-              />
-            ) : (
-              <View style={styles.emptyPortrait}>
-                <Swords size={14} color={HEXTECH.textMuted} />
-              </View>
-            )}
-
-            {isHovering ? (
-              <View style={styles.hoverBadge}>
-                <Text style={styles.hoverBadgeText}>HOVER</Text>
-              </View>
-            ) : null}
-          </View>
-
-          {/* Identity & Status */}
-          <View style={styles.teamCardInfo}>
-            <View style={styles.teamNameRow}>
-              {member.assignedPosition ? (
-                <CdnImage
-                  source={service.getPositionIconUrl(member.assignedPosition)}
-                  size={13}
-                  resizeMode="contain"
-                  alt={member.assignedPosition}
-                />
-              ) : null}
-              <Text
-                style={[styles.teamPlayerName, isMe && styles.teamPlayerNameSelf]}
-                numberOfLines={1}
-              >
-                {baseName}
-                {isMe ? " (YOU)" : ""}
-              </Text>
-            </View>
-
-            <Text
-              style={[
-                styles.teamChampSubtitle,
-                isCellActive && { color: activeBorderColor },
-              ]}
-              numberOfLines={1}
-            >
-              {isCellActive
-                ? cellActiveAction?.type === "ban"
-                  ? "Banning..."
-                  : "Picking..."
-                : champMeta?.name ??
-                  (lockedChampId > 0 ? `#${lockedChampId}` : "Pending")}
-            </Text>
-          </View>
-
-          {/* Ally Summoner Spells mini-icons */}
           {isAlly ? (
-            <View style={styles.miniSpellsCol}>
-              <CdnImage
-                source={service.getSummonerSpellIconUrl(member.spell1Id)}
-                size={16}
-                borderRadius={3}
-                alt="Spell 1"
-              />
-              <CdnImage
-                source={service.getSummonerSpellIconUrl(member.spell2Id)}
-                size={16}
-                borderRadius={3}
-                alt="Spell 2"
-              />
-            </View>
-          ) : null}
+            <>
+              {avatarNode}
+              {infoNode}
+            </>
+          ) : (
+            <>
+              {infoNode}
+              {avatarNode}
+            </>
+          )}
         </View>
 
         {/* Ally Quick Actions: Swaps & Report */}
@@ -1094,7 +1220,7 @@ export function ChampSelectScreen({
 
   return (
     <View testID="champ-select-screen" style={styles.root}>
-      {/* 1. Smooth 60fps Phase Countdown Timer & Turn Banner */}
+      {/* 1. Smooth Phase Countdown Timer & Turn Banner */}
       <PhaseTimerBanner
         timer={champSelect.timer}
         bannerTitle={phaseBannerInfo.title}
@@ -1103,7 +1229,7 @@ export function ChampSelectScreen({
         onPeekTabs={onPeekTabs}
       />
 
-      {/* 2. Scrollable Draft Arena (Bans, 5v5 Board, Incoming Swaps, ARAM Bench, Champion Grid) */}
+      {/* 2. Scrollable Draft Arena */}
       <ScrollView
         style={styles.arenaScroll}
         contentContainerStyle={styles.arenaScrollContent}
@@ -1112,7 +1238,7 @@ export function ChampSelectScreen({
         {/* Compact 5v5 Bans Header Strip */}
         <View testID="champ-select-bans-strip" style={styles.bansStrip}>
           <View style={styles.bansSide}>
-            <Text style={styles.bansLabelAlly}>ALLY BANS</Text>
+            <Text style={styles.bansLabelAlly}>YOUR BANS</Text>
             <View style={styles.bansSlotsRow}>
               {allyBans.map((champId, idx) => (
                 <View
@@ -1174,11 +1300,19 @@ export function ChampSelectScreen({
           </View>
         </View>
 
-        {/* Live 5v5 Ally & Enemy Team Draft Board */}
+        {/* Facing-Each-Other 5v5 Draft Board */}
         <View testID="champ-select-draft-board" style={styles.draftBoard}>
           <View style={[styles.teamColumn, styles.allyColumn]}>
-            <Text style={styles.allyColumnHeader}>ALLY TEAM</Text>
+            <Text style={styles.allyColumnHeader}>YOUR TEAM</Text>
             {champSelect.myTeam.map((m, idx) => renderTeamCard(m, idx, true))}
+          </View>
+
+          <View style={styles.centerVsDivider}>
+            <View style={styles.centerDividerLine} />
+            <View style={styles.centerVsPill}>
+              <Text style={styles.centerVsText}>VS</Text>
+            </View>
+            <View style={styles.centerDividerLine} />
           </View>
 
           <View style={[styles.teamColumn, styles.enemyColumn]}>
@@ -1907,11 +2041,11 @@ export function ChampSelectScreen({
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: HEXTECH.bg,
+    backgroundColor: "transparent",
   },
   emptyContainer: {
     flex: 1,
-    backgroundColor: HEXTECH.bg,
+    backgroundColor: "transparent",
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
@@ -1930,9 +2064,9 @@ const styles = StyleSheet.create({
     maxWidth: 320,
   },
 
-  // Phase Banner & 60fps Timer
+  // Phase Banner & Timer
   phaseBanner: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.dockGlass,
     borderBottomWidth: 1,
     borderBottomColor: HEXTECH.borderGold,
   },
@@ -2026,7 +2160,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: HEXTECH.border,
@@ -2090,24 +2224,25 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
 
-  // 5v5 Live Draft Board
+  // Facing-Each-Other 5v5 Live Draft Board
   draftBoard: {
     flexDirection: "row",
-    gap: 8,
+    alignItems: "stretch",
+    gap: 4,
   },
   teamColumn: {
     flex: 1,
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     padding: 6,
-    gap: 5,
+    gap: 6,
   },
   allyColumn: {
-    borderColor: "rgba(10, 200, 185, 0.45)",
+    borderColor: "rgba(10, 200, 185, 0.4)",
   },
   enemyColumn: {
-    borderColor: "rgba(232, 64, 87, 0.45)",
+    borderColor: "rgba(232, 64, 87, 0.4)",
   },
   allyColumnHeader: {
     color: HEXTECH.cyan,
@@ -2122,45 +2257,103 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     letterSpacing: 1,
     paddingHorizontal: 2,
+    textAlign: "right",
+  },
+  centerVsDivider: {
+    width: 22,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 14,
+  },
+  centerDividerLine: {
+    flex: 1,
+    width: 1,
+    backgroundColor: "rgba(200, 170, 110, 0.28)",
+  },
+  centerVsPill: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: TINT.cardGlass,
+    borderWidth: 1,
+    borderColor: HEXTECH.borderGold,
+    alignItems: "center",
+    justifyContent: "center",
+    marginVertical: 4,
+  },
+  centerVsText: {
+    color: HEXTECH.gold,
+    fontSize: 8,
+    fontWeight: "900",
+    letterSpacing: 0.4,
   },
   teamCard: {
-    backgroundColor: HEXTECH.surfaceElevated,
-    borderRadius: RADIUS.sm,
+    backgroundColor: TINT.elevatedGlass,
+    borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: HEXTECH.border,
-    padding: 5,
-    gap: 4,
+    padding: 6,
+    gap: 5,
     position: "relative",
-    overflow: "hidden",
   },
   teamCardSelf: {
     borderColor: HEXTECH.gold,
-    backgroundColor: "#112440",
-  },
-  activeCellGlow: {
-    ...StyleSheet.absoluteFillObject,
-    borderWidth: 2,
-    borderRadius: RADIUS.sm,
+    backgroundColor: "rgba(17, 36, 64, 0.94)",
   },
   teamCardMainRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 7,
   },
-  portraitWrap: {
-    width: 36,
-    height: 36,
-    borderRadius: 6,
+  avatarRingStage: {
+    width: 46,
+    height: 46,
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  activeTurnRingWrap: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    borderRadius: 23,
+  },
+  activeTurnRingPickFallback: {
+    borderWidth: 2.5,
+    borderColor: HEXTECH.cyan,
+    backgroundColor: "rgba(10, 200, 185, 0.16)",
+  },
+  activeTurnRingBanFallback: {
+    borderWidth: 2.5,
+    borderColor: HEXTECH.crimson,
+    backgroundColor: "rgba(232, 64, 87, 0.18)",
+  },
+  portraitCircle: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     position: "relative",
     overflow: "hidden",
-  },
-  emptyPortrait: {
-    width: 36,
-    height: 36,
-    borderRadius: 6,
-    backgroundColor: TINT.bgSlot,
-    borderWidth: 1,
+    backgroundColor: HEXTECH.bg,
+    borderWidth: 1.5,
     borderColor: HEXTECH.border,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  portraitCircleSelf: {
+    borderColor: HEXTECH.gold,
+  },
+  portraitCircleActiveInner: {
+    borderWidth: 2,
+    borderColor: HEXTECH.bg,
+  },
+  emptyPortraitCircle: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: TINT.bgSlot,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -2182,11 +2375,18 @@ const styles = StyleSheet.create({
   teamCardInfo: {
     flex: 1,
     minWidth: 0,
+    gap: 2,
+  },
+  teamCardInfoEnemy: {
+    alignItems: "flex-end",
   },
   teamNameRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+  },
+  teamNameRowEnemy: {
+    flexDirection: "row-reverse",
   },
   teamPlayerName: {
     color: HEXTECH.text,
@@ -2197,15 +2397,19 @@ const styles = StyleSheet.create({
   teamPlayerNameSelf: {
     color: HEXTECH.goldLight,
   },
+  teamTextRight: {
+    textAlign: "right",
+  },
   teamChampSubtitle: {
     color: HEXTECH.textSecondary,
     fontSize: 10,
     fontWeight: "600",
-    marginTop: 1,
   },
-  miniSpellsCol: {
-    gap: 2,
+  miniSpellsRow: {
+    flexDirection: "row",
     alignItems: "center",
+    gap: 3,
+    marginTop: 1,
   },
   allyQuickActionsRow: {
     flexDirection: "row",
@@ -2213,7 +2417,7 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
     flexWrap: "wrap",
     gap: 4,
-    paddingTop: 2,
+    paddingTop: 3,
     borderTopWidth: 1,
     borderTopColor: "rgba(30, 45, 69, 0.7)",
   },
@@ -2256,7 +2460,7 @@ const styles = StyleSheet.create({
 
   // Incoming Swap Request Toast Banner
   incomingSwapCard: {
-    backgroundColor: HEXTECH.surfaceElevated,
+    backgroundColor: TINT.elevatedGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1.5,
     borderColor: HEXTECH.gold,
@@ -2330,7 +2534,7 @@ const styles = StyleSheet.create({
 
   // ARAM Bench & Reroll Bar
   aramBar: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: HEXTECH.borderGold,
@@ -2402,7 +2606,7 @@ const styles = StyleSheet.create({
 
   // Champion Grid Section
   gridSection: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.cardGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: HEXTECH.border,
@@ -2412,7 +2616,7 @@ const styles = StyleSheet.create({
   searchBarWrap: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: HEXTECH.bg,
+    backgroundColor: TINT.bgSlot,
     borderRadius: RADIUS.sm,
     borderWidth: 1,
     borderColor: HEXTECH.border,
@@ -2567,7 +2771,7 @@ const styles = StyleSheet.create({
 
   // Bottom Thumb-Zone Loadout Dock & Primary CTA
   dockContainer: {
-    backgroundColor: HEXTECH.surface,
+    backgroundColor: TINT.dockGlass,
     borderTopWidth: 1.5,
     borderTopColor: HEXTECH.borderGold,
     paddingHorizontal: 10,

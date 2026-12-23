@@ -1,4 +1,6 @@
+import http from "node:http";
 import https from "node:https";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import type {
@@ -355,5 +357,48 @@ describe("LcuClient + MockLcuServer (self-signed HTTPS + WSS WAMP 1.0)", () => {
         // Handled via unexpected-response or rejection
       });
     });
+  });
+
+  it("falls back to REST reachability when WebSocket handshake fails while REST is healthy", async () => {
+    const restOnlyServer = http.createServer((req, res) => {
+      if (req.url === "/lol-gameflow/v1/gameflow-phase") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify("None"));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    // Reject WebSocket upgrade requests
+    restOnlyServer.on("upgrade", (_req, socket) => {
+      socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+    });
+
+    await new Promise<void>((resolve) => restOnlyServer.listen(0, "127.0.0.1", resolve));
+    const port = (restOnlyServer.address() as AddressInfo).port;
+
+    const client = new LcuClient({
+      pid: 9999,
+      port,
+      password: "rest-only-password",
+      protocol: "http",
+    });
+
+    let connectedEvents = 0;
+    client.on("connected", () => {
+      connectedEvents += 1;
+    });
+
+    try {
+      expect(await client.probeRestReachable()).toBe(true);
+      await client.connect();
+      expect(client.isConnected()).toBe(true);
+      expect(connectedEvents).toBe(1);
+      expect(await client.getGameflowPhase()).toBe("None");
+    } finally {
+      client.disconnect();
+      await new Promise<void>((resolve) => restOnlyServer.close(() => resolve()));
+    }
   });
 });

@@ -193,7 +193,8 @@ function normalizePosition(position: string): LaneFallbackKey {
   return POSITION_ALIASES[key] ?? "FILL";
 }
 
-function normalizeRankTier(tier: string): string {
+function normalizeRankTier(tier?: string | null): string {
+  if (typeof tier !== "string") return "UNRANKED";
   const upper = tier.trim().toUpperCase();
   return VALID_RANK_TIERS.has(upper) ? upper : "UNRANKED";
 }
@@ -895,9 +896,16 @@ export class CdnAssetService {
     };
   }
 
-  getRankEmblemUrl(tier: string): ResolvedAssetUrl {
+  getRankEmblemUrl(tier?: string | null): ResolvedAssetUrl {
     const normalized = normalizeRankTier(tier);
     const fallback = RANK_FALLBACK_SVGS[normalized] ?? RANK_FALLBACK_SVGS.UNRANKED;
+
+    if (normalized === "UNRANKED") {
+      return {
+        primary: fallback,
+        fallback,
+      };
+    }
 
     return {
       primary: `${CDRAGON_BASE}/plugins/rcp-fe-lol-static-assets/global/default/images/ranked-emblem/emblem-${normalized.toLowerCase()}.png`,
@@ -1053,7 +1061,7 @@ export const getEmoteIconUrl = (
   lcuPath?: string
 ): ResolvedAssetUrl => cdnAssets.getEmoteIconUrl(emoteId, lcuPath);
 
-export const getRankEmblemUrl = (tier: string): ResolvedAssetUrl =>
+export const getRankEmblemUrl = (tier?: string | null): ResolvedAssetUrl =>
   cdnAssets.getRankEmblemUrl(tier);
 
 export const getItemIconUrl = (itemId: number): ResolvedAssetUrl =>

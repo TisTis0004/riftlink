@@ -107,7 +107,98 @@ const STORAGE_KEYS = {
   deviceToken: "riftlink.deviceToken",
   hapticsEnabled: "riftlink.hapticsEnabled",
   soundEnabled: "riftlink.soundEnabled",
+  cachedProfile: "riftlink.cachedProfile.v1",
 } as const;
+
+const TOAST_DEDUPE_WINDOW_MS = 8000;
+const TOAST_AUTO_DISMISS_MS = 3200;
+
+interface CachedProfileData {
+  summoner: SummonerProfile | null;
+  ranked: RankedStats | null;
+  matchHistory: MatchHistoryGame[];
+  queues: GameQueue[];
+  lastSyncedAt: number | null;
+}
+
+export function isConnectivityErrorMessage(text: string): boolean {
+  return /not connected|unable to reach|timed out after|connection timed out|request timed out|probe timed out|handshake timed out|bridge is currently offline|league of legends client is not connected|websocket|network|sync failed|connection failed|disconnected by client|connection reset/i.test(
+    text
+  );
+}
+
+function sanitizeToastBody(body?: string): string | undefined {
+  if (!body) return undefined;
+  const cleaned = body.replace(/\s*\(RPC\s+['"][^'"]+['"]\)/gi, "").trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function shouldSuppressErrorToast(
+  state: Pick<RiftStoreState, "connectionMode" | "lcuConnected">,
+  errMsg: string
+): boolean {
+  const isOnline =
+    state.connectionMode === "lan" || state.connectionMode === "relay";
+  if (!isOnline || !state.lcuConnected) {
+    return true;
+  }
+  return isConnectivityErrorMessage(errMsg);
+}
+
+function loadCachedProfile(): CachedProfileData | null {
+  const raw = storage.getItem(STORAGE_KEYS.cachedProfile);
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return null;
+    const summoner = isRecord(parsed.summoner)
+      ? (parsed.summoner as unknown as SummonerProfile)
+      : null;
+    const ranked = isRecord(parsed.ranked)
+      ? (parsed.ranked as unknown as RankedStats)
+      : null;
+    const matchHistory = Array.isArray(parsed.matchHistory)
+      ? (parsed.matchHistory as MatchHistoryGame[])
+      : [];
+    const queues = Array.isArray(parsed.queues)
+      ? (parsed.queues as GameQueue[])
+      : [];
+    const lastSyncedAt =
+      typeof parsed.lastSyncedAt === "number" && Number.isFinite(parsed.lastSyncedAt)
+        ? parsed.lastSyncedAt
+        : null;
+    if (!summoner && !ranked && matchHistory.length === 0 && queues.length === 0) {
+      return null;
+    }
+    return {
+      summoner,
+      ranked,
+      matchHistory,
+      queues,
+      lastSyncedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedProfile(data: CachedProfileData): void {
+  if (!data.summoner) return;
+  try {
+    storage.setItem(
+      STORAGE_KEYS.cachedProfile,
+      JSON.stringify({
+        summoner: data.summoner,
+        ranked: data.ranked ?? null,
+        matchHistory: Array.isArray(data.matchHistory) ? data.matchHistory : [],
+        queues: Array.isArray(data.queues) ? data.queues : [],
+        lastSyncedAt: data.lastSyncedAt ?? Date.now(),
+      })
+    );
+  } catch {
+    // Ignore storage quota or serialization errors
+  }
+}
 
 const EMOTE_LOADOUT_KEY_TO_SLOT: Record<string, EmoteWheelSlot> = {
   EMOTES_WHEEL_CENTER: "CENTER",
@@ -250,6 +341,7 @@ const INITIAL_DOMAIN_STATE = {
   isMockLcu: false,
   lcuDiscoverySource: null as string | null,
   lastStateSeq: 0,
+  lastSyncedAt: null as number | null,
   gameflowPhase: "None" as GameflowPhase,
   summoner: null as SummonerProfile | null,
   ranked: null as RankedStats | null,
@@ -287,6 +379,7 @@ let activeConnection: ConnectionLike | null = null;
 let readyCheckAlertActive = false;
 let toastCounter = 0;
 const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const recentToastTimestamps = new Map<string, number>();
 
 export function setConnectionFactory(factory: ConnectionFactory | null): void {
   customConnectionFactory = factory;
@@ -320,6 +413,7 @@ export interface RiftStoreState {
   isMockLcu: boolean;
   lcuDiscoverySource: string | null;
   lastStateSeq: number;
+  lastSyncedAt: number | null;
   isSyncing: boolean;
 
   // UI & preferences
@@ -364,6 +458,7 @@ export interface RiftStoreState {
   connectWithPairingInput: (input: string) => Promise<boolean>;
   connectWithPairingPayload: (payload: PairingPayload) => Promise<boolean>;
   restoreSavedSession: () => Promise<boolean>;
+  hydrateCachedProfile: () => boolean;
   disconnectAndUnpair: () => void;
   resyncFullState: () => Promise<FullStateSnapshot | null>;
   setActiveTab: (tab: ActiveTab) => void;
@@ -513,6 +608,8 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     return activeConnection.sendRpc<TResult>(method, params);
   };
 
+  const initialCachedProfile = loadCachedProfile();
+
   return {
     connectionMode: "disconnected",
     connectionError: null,
@@ -529,6 +626,15 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     toasts: [],
 
     ...INITIAL_DOMAIN_STATE,
+    ...(initialCachedProfile
+      ? {
+          summoner: initialCachedProfile.summoner,
+          ranked: initialCachedProfile.ranked,
+          matchHistory: initialCachedProfile.matchHistory,
+          queues: initialCachedProfile.queues,
+          lastSyncedAt: initialCachedProfile.lastSyncedAt,
+        }
+      : {}),
 
     connectWithPairingInput: async (input: string): Promise<boolean> => {
       try {
@@ -600,6 +706,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
           get().applyWampEvent(event, stateSeq);
         },
         onBridgeStatus: (status) => {
+          const wasLcuConnected = get().lcuConnected;
           set((state) => ({
             lcuConnected: status.lcuConnected,
             isMockLcu: status.isMockLcu,
@@ -608,10 +715,14 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
             settings: { ...status.settings },
             lastStateSeq: Math.max(state.lastStateSeq, status.stateSeq),
           }));
+          if (!wasLcuConnected && status.lcuConnected) {
+            void get().resyncFullState();
+          }
         },
         onRevoked: (reason) => {
           storage.removeItem(STORAGE_KEYS.pairingPayload);
           storage.removeItem(STORAGE_KEYS.deviceToken);
+          storage.removeItem(STORAGE_KEYS.cachedProfile);
           activeConnection = null;
           readyCheckAlertActive = false;
           set({
@@ -653,17 +764,31 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
           connectionError: message,
           errorBanner: message,
         });
-        triggerErrorHaptic(get().hapticsEnabled);
-        get().pushToast({
-          type: "error",
-          title: "Connection Failed",
-          body: message,
-        });
         return false;
       }
     },
 
+    hydrateCachedProfile: (): boolean => {
+      const cached = loadCachedProfile();
+      if (!cached) {
+        return false;
+      }
+      set((state) => ({
+        summoner: state.summoner ?? cached.summoner,
+        ranked: state.ranked ?? cached.ranked,
+        matchHistory:
+          state.matchHistory.length > 0
+            ? state.matchHistory
+            : cached.matchHistory,
+        queues: state.queues.length > 0 ? state.queues : cached.queues,
+        lastSyncedAt: state.lastSyncedAt ?? cached.lastSyncedAt,
+      }));
+      return true;
+    },
+
     restoreSavedSession: async (): Promise<boolean> => {
+      get().hydrateCachedProfile();
+
       const windowPairingUrl = extractInitialPairingUrlFromWindow();
       if (windowPairingUrl) {
         return get().connectWithPairingInput(windowPairingUrl);
@@ -694,8 +819,10 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       }
       readyCheckAlertActive = false;
       clearAllToastTimers();
+      recentToastTimestamps.clear();
       storage.removeItem(STORAGE_KEYS.pairingPayload);
       storage.removeItem(STORAGE_KEYS.deviceToken);
+      storage.removeItem(STORAGE_KEYS.cachedProfile);
       set({
         ...INITIAL_DOMAIN_STATE,
         connectionMode: "disconnected",
@@ -717,12 +844,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         const snapshot = await get().rpc("sync.fullState");
         get().applySnapshot(snapshot);
         return snapshot;
-      } catch (err) {
-        get().pushToast({
-          type: "error",
-          title: "Sync Failed",
-          body: err instanceof Error ? err.message : String(err),
-        });
+      } catch {
         return null;
       } finally {
         set({ isSyncing: false });
@@ -762,30 +884,75 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       type?: ToastMessage["type"],
       body?: string
     ): string => {
-      const id = `toast-${++toastCounter}-${Date.now().toString(36)}`;
-      const entry: ToastMessage =
+      const now = Date.now();
+      const rawTitle =
         typeof toastOrMessage === "string"
-          ? {
-              id,
-              type: type ?? "info",
-              title: toastOrMessage,
-              message: toastOrMessage,
-              ...(body ? { body } : {}),
-              createdAt: Date.now(),
-            }
-          : {
-              ...toastOrMessage,
-              message: toastOrMessage.message ?? toastOrMessage.title,
-              id,
-              createdAt: Date.now(),
-            };
-      set((state) => ({
-        toasts: [entry, ...state.toasts].slice(0, 4),
-      }));
+          ? toastOrMessage
+          : toastOrMessage.title;
+      const resolvedType: ToastMessage["type"] =
+        typeof toastOrMessage === "string"
+          ? (type ?? "info")
+          : toastOrMessage.type;
+      const rawMessage =
+        typeof toastOrMessage === "string"
+          ? toastOrMessage
+          : (toastOrMessage.message ?? toastOrMessage.title);
+      const rawBody =
+        typeof toastOrMessage === "string" ? body : toastOrMessage.body;
+      const cleanBody = sanitizeToastBody(rawBody);
+      const dedupeKey = `${resolvedType}:${rawTitle.trim().toLowerCase()}`;
+
+      const existing = get().toasts.find(
+        (t) => `${t.type}:${t.title.trim().toLowerCase()}` === dedupeKey
+      );
+      if (existing) {
+        const prevTimer = toastTimers.get(existing.id);
+        if (prevTimer) {
+          clearTimeout(prevTimer);
+        }
+        const updatedEntry: ToastMessage = {
+          id: existing.id,
+          type: resolvedType,
+          title: rawTitle,
+          message: rawMessage,
+          ...(cleanBody !== undefined ? { body: cleanBody } : {}),
+          createdAt: now,
+        };
+        recentToastTimestamps.set(dedupeKey, now);
+        set({ toasts: [updatedEntry] });
+        const timer = setTimeout(() => {
+          toastTimers.delete(existing.id);
+          get().dismissToast(existing.id);
+        }, TOAST_AUTO_DISMISS_MS);
+        toastTimers.set(existing.id, timer);
+        return existing.id;
+      }
+
+      const lastShownAt = recentToastTimestamps.get(dedupeKey);
+      if (
+        lastShownAt !== undefined &&
+        now - lastShownAt < TOAST_DEDUPE_WINDOW_MS
+      ) {
+        return "";
+      }
+
+      clearAllToastTimers();
+
+      const id = `toast-${++toastCounter}-${now.toString(36)}`;
+      const entry: ToastMessage = {
+        id,
+        type: resolvedType,
+        title: rawTitle,
+        message: rawMessage,
+        ...(cleanBody !== undefined ? { body: cleanBody } : {}),
+        createdAt: now,
+      };
+      recentToastTimestamps.set(dedupeKey, now);
+      set({ toasts: [entry] });
       const timer = setTimeout(() => {
         toastTimers.delete(id);
         get().dismissToast(id);
-      }, 4500);
+      }, TOAST_AUTO_DISMISS_MS);
       toastTimers.set(id, timer);
       return id;
     }) as RiftStoreState["pushToast"],
@@ -806,17 +973,48 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         readyCheckAlertActive = false;
       }
 
+      const preserveOfflineCache =
+        !snapshot.lcuConnected && snapshot.summoner === null;
+      const fallbackCache =
+        preserveOfflineCache && !prev.summoner ? loadCachedProfile() : null;
+
+      const nextSummoner = preserveOfflineCache
+        ? (prev.summoner ?? fallbackCache?.summoner ?? null)
+        : snapshot.summoner;
+      const nextRanked = preserveOfflineCache
+        ? (snapshot.ranked ?? prev.ranked ?? fallbackCache?.ranked ?? null)
+        : snapshot.ranked;
+      const nextMatchHistory = preserveOfflineCache
+        ? snapshot.matchHistory && snapshot.matchHistory.length > 0
+          ? snapshot.matchHistory
+          : prev.matchHistory.length > 0
+            ? prev.matchHistory
+            : (fallbackCache?.matchHistory ?? [])
+        : (snapshot.matchHistory ?? []);
+      const nextQueues = preserveOfflineCache
+        ? snapshot.queues && snapshot.queues.length > 0
+          ? snapshot.queues
+          : prev.queues.length > 0
+            ? prev.queues
+            : (fallbackCache?.queues ?? [])
+        : (snapshot.queues ?? []);
+      const nextLastSyncedAt =
+        snapshot.summoner !== null
+          ? Date.now()
+          : (prev.lastSyncedAt ?? fallbackCache?.lastSyncedAt ?? null);
+
       set({
         lastStateSeq: snapshot.stateSeq,
+        lastSyncedAt: nextLastSyncedAt,
         bridgeName: snapshot.bridgeName || prev.bridgeName,
         lcuConnected: snapshot.lcuConnected,
         isMockLcu: snapshot.isMockLcu,
         lcuDiscoverySource: snapshot.lcuDiscoverySource ?? null,
         gameflowPhase: snapshot.gameflowPhase,
-        summoner: snapshot.summoner,
-        ranked: snapshot.ranked,
-        matchHistory: snapshot.matchHistory ?? [],
-        queues: snapshot.queues ?? [],
+        summoner: nextSummoner,
+        ranked: nextRanked,
+        matchHistory: nextMatchHistory,
+        queues: nextQueues,
         lobby: snapshot.lobby,
         searchState: snapshot.searchState,
         receivedInvitations: snapshot.receivedInvitations ?? [],
@@ -844,6 +1042,16 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
           : { ...DEFAULT_SETTINGS },
       });
 
+      if (snapshot.summoner !== null) {
+        saveCachedProfile({
+          summoner: nextSummoner,
+          ranked: nextRanked,
+          matchHistory: nextMatchHistory,
+          queues: nextQueues,
+          lastSyncedAt: nextLastSyncedAt,
+        });
+      }
+
       if (enteringReadyCheck) {
         triggerMatchFoundAlerts(get());
       }
@@ -865,6 +1073,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       };
 
       let shouldTriggerMatchFound = false;
+      let shouldPersistProfileCache = false;
 
       if (uri === "/lol-gameflow/v1/gameflow-phase") {
         if (typeof event.data === "string") {
@@ -883,8 +1092,16 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         }
       } else if (uri === "/lol-summoner/v1/current-summoner") {
         patch.summoner = isDelete ? null : (event.data as SummonerProfile);
+        if (!isDelete && patch.summoner) {
+          patch.lastSyncedAt = Date.now();
+          shouldPersistProfileCache = true;
+        }
       } else if (uri === "/lol-ranked/v1/current-ranked-stats") {
         patch.ranked = isDelete ? null : (event.data as RankedStats);
+        if (prev.summoner !== null) {
+          patch.lastSyncedAt = Date.now();
+          shouldPersistProfileCache = true;
+        }
       } else if (uri === "/lol-lobby/v2/lobby") {
         patch.lobby = isDelete ? null : (event.data as LobbyState);
       } else if (
@@ -1194,6 +1411,19 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
 
       set(patch);
 
+      if (shouldPersistProfileCache) {
+        const after = get();
+        if (after.summoner !== null) {
+          saveCachedProfile({
+            summoner: after.summoner,
+            ranked: after.ranked,
+            matchHistory: after.matchHistory,
+            queues: after.queues,
+            lastSyncedAt: after.lastSyncedAt,
+          });
+        }
+      }
+
       if (shouldTriggerMatchFound) {
         triggerMatchFoundAlerts(get());
       }
@@ -1232,12 +1462,15 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         if (get().lastStateSeq === preSeq && Object.keys(rollbackPatch).length > 0) {
           set(rollbackPatch);
         }
-        triggerErrorHaptic(get().hapticsEnabled);
-        get().pushToast({
-          type: "error",
-          title: rollbackMessage ?? "Action failed",
-          body: err instanceof Error ? err.message : String(err),
-        });
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (!shouldSuppressErrorToast(get(), errMsg)) {
+          triggerErrorHaptic(get().hapticsEnabled);
+          get().pushToast({
+            type: "error",
+            title: rollbackMessage ?? "Action failed",
+            body: errMsg,
+          });
+        }
         return null;
       }
     },
@@ -1258,12 +1491,15 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         return details;
       } catch (err) {
         set({ loadingMatchDetails: false, loadingMatchDetail: false });
-        triggerErrorHaptic(get().hapticsEnabled);
-        get().pushToast({
-          type: "error",
-          title: "Could not load match details",
-          body: err instanceof Error ? err.message : String(err),
-        });
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (!shouldSuppressErrorToast(get(), errMsg)) {
+          triggerErrorHaptic(get().hapticsEnabled);
+          get().pushToast({
+            type: "error",
+            title: "Could not load match details",
+            body: errMsg,
+          });
+        }
         return null;
       }
     },
@@ -1946,11 +2182,14 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         set({ recommendedRunePages: list });
         return list;
       } catch (err) {
-        get().pushToast({
-          type: "error",
-          title: "Could not load recommended runes",
-          body: err instanceof Error ? err.message : String(err),
-        });
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (!shouldSuppressErrorToast(get(), errMsg)) {
+          get().pushToast({
+            type: "error",
+            title: "Could not load recommended runes",
+            body: errMsg,
+          });
+        }
         return [];
       }
     },

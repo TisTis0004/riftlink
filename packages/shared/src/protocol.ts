@@ -399,6 +399,10 @@ export type BridgeWireMessage =
       event: WampEventPayload;
     }
   | {
+      kind: "state.snapshot";
+      snapshot: FullStateSnapshot;
+    }
+  | {
       kind: "bridge.status";
       stateSeq: number;
       lcuConnected: boolean;
