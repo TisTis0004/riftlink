@@ -101,6 +101,7 @@ export interface DesktopBridgeOptions {
   tunnelOptions?: Partial<TunnelOptions>;
   startupRegistrySetter?: typeof setWindowsStartupRegistry;
   loginReadinessIntervalMs?: number;
+  discoveryPollIntervalMs?: number;
 }
 
 interface LanPeerSession {
@@ -2528,6 +2529,9 @@ export class DesktopBridge extends EventEmitter {
     const watcher = new LcuDiscoveryWatcher({
       customInstallDir: this.settings.leagueInstallDir,
       customLockfilePath: this.options.customLockfilePath,
+      ...(this.options.discoveryPollIntervalMs !== undefined
+        ? { pollIntervalMs: this.options.discoveryPollIntervalMs }
+        : {}),
     });
     this.discoveryWatcher = watcher;
 

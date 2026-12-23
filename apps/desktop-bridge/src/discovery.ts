@@ -748,10 +748,11 @@ export async function discoverLcuCredentials(
   const commandRunner = options.commandRunner ?? defaultCommandRunner;
   const env = options.env ?? process.env;
 
-  // 0. Explicit lockfile override (e.g. Mock LCU or CLI flag)
-  if (options.customLockfilePath) {
-    const creds = tryReadLockfile(options.customLockfilePath, fsAdapter);
-    if (creds) return creds;
+  // 0. Explicit lockfile override (e.g. Mock LCU or --lockfile CLI flag)
+  // When explicitly targeting a single lockfile path, do not fall through to
+  // spawning system-wide PowerShell/WMIC/ps process scans if the file does not exist yet.
+  if (options.customLockfilePath && options.customLockfilePath.trim().length > 0) {
+    return tryReadLockfile(options.customLockfilePath, fsAdapter);
   }
 
   if (platform === "win32") {

@@ -244,6 +244,7 @@ describe("Windows Startup Registry & System Tray Integration", () => {
       disableConfigPersistence: true,
       enableTunnel: false,
       customLockfilePath: lockfilePath,
+      discoveryPollIntervalMs: 60,
     });
 
     const activatedUrls: string[] = [];
