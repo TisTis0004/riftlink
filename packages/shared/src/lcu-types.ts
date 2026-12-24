@@ -235,12 +235,31 @@ export interface LobbyMember {
   summonerLevel: number;
   isLeader: boolean;
   isBot?: boolean;
+  teamId?: 100 | 200;
+  botChampionId?: number;
+  botDifficulty?:
+    | "INTRO"
+    | "EASY"
+    | "MEDIUM"
+    | "HARD"
+    | "UBER"
+    | "TUTORIAL"
+    | (string & {});
+  botId?: string;
+  summonerInternalName?: string;
+  botPosition?: PositionPreference;
   ready: boolean;
   allowedInviteOthers: boolean;
   allowedKickOthers: boolean;
   allowedStartActivity: boolean;
   firstPositionPreference: PositionPreference;
   secondPositionPreference: PositionPreference;
+}
+
+export interface AvailableBotChampion {
+  id: number;
+  name: string;
+  botDifficulties?: string[];
 }
 
 export interface LobbyInvitation {
@@ -259,6 +278,12 @@ export interface LobbyState {
     showPositionSelector: boolean;
     isCustom: boolean;
     maxLobbySize: number;
+    customTeam100?: LobbyMember[];
+    customTeam200?: LobbyMember[];
+    customSpectators?: LobbyMember[];
+    customLobbyName?: string;
+    gameMutator?: string;
+    teamSize?: number;
   };
   localMember: LobbyMember;
   members: LobbyMember[];

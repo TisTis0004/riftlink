@@ -1707,6 +1707,96 @@ export class DesktopBridge extends EventEmitter {
         return lcu.createLobby(Number(params.queueId));
       }
 
+      case "lobby.createCustom": {
+        const lcu = this.requireLcu();
+        const modeRaw = typeof params.mode === "string" ? params.mode.toUpperCase() : "CLASSIC";
+        const mode =
+          modeRaw === "PRACTICETOOL" || modeRaw === "ARAM" || modeRaw === "CLASSIC"
+            ? modeRaw
+            : "CLASSIC";
+        const mapId =
+          params.mapId === 11 || params.mapId === 12
+            ? params.mapId
+            : undefined;
+        const pickModeId =
+          params.pickModeId === 1 ||
+          params.pickModeId === 2 ||
+          params.pickModeId === 4 ||
+          params.pickModeId === 6
+            ? params.pickModeId
+            : undefined;
+        const teamSize =
+          params.teamSize !== undefined ? Number(params.teamSize) : undefined;
+        const lobbyName =
+          typeof params.lobbyName === "string" ? params.lobbyName : undefined;
+        const created = await lcu.createCustomGameLobby({
+          mode,
+          mapId,
+          pickModeId,
+          teamSize,
+          lobbyName,
+        });
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
+        return created;
+      }
+
+      case "lobby.switchCustomTeam": {
+        const lcu = this.requireLcu();
+        await lcu.switchCustomTeam();
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
+        return { ok: true };
+      }
+
+      case "lobby.getAvailableBots": {
+        const lcu = this.requireLcu();
+        return lcu.getAvailableCustomBots();
+      }
+
+      case "lobby.addCustomBot": {
+        const lcu = this.requireLcu();
+        const teamId: "100" | "200" =
+          String(params.teamId) === "200" ? "200" : "100";
+        await lcu.addCustomBot(
+          Number(params.championId),
+          String(params.botDifficulty ?? "MEDIUM"),
+          teamId
+        );
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
+        return { ok: true };
+      }
+
+      case "lobby.removeCustomBot": {
+        const lcu = this.requireLcu();
+        const teamId =
+          params.teamId !== undefined
+            ? (String(params.teamId) === "200" ? "200" : "100")
+            : undefined;
+        await lcu.removeCustomBot(
+          String(params.botId ?? ""),
+          params.championId !== undefined ? Number(params.championId) : undefined,
+          teamId
+        );
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
+        return { ok: true };
+      }
+
+      case "lobby.startCustomChampSelect": {
+        const lcu = this.requireLcu();
+        await lcu.startCustomChampSelect();
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
+        return { ok: true };
+      }
+
       case "lobby.leave": {
         const lcu = this.requireLcu();
         await lcu.leaveLobby();

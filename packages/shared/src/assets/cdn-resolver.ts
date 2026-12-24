@@ -13,6 +13,8 @@ import {
 import {
   CHAMPION_PLACEHOLDER_SVG,
   EMOTE_PLACEHOLDER_SVG,
+  GAME_MODE_CARD_ART_SVGS,
+  GAME_MODE_CREST_SVGS,
   ITEM_EMPTY_SVG,
   LANE_FALLBACK_SVGS,
   PROFILE_PLACEHOLDER_SVG,
@@ -20,6 +22,7 @@ import {
   RUNE_PLACEHOLDER_SVG,
   SPELL_PLACEHOLDER_SVG,
   WARD_PLACEHOLDER_SVG,
+  type GameModeAssetKey,
   type LaneFallbackKey,
 } from "./fallbacks";
 
@@ -942,6 +945,74 @@ export class CdnAssetService {
     };
   }
 
+  getGameModeCardArtUrl(mode: GameModeAssetKey): ResolvedAssetUrl {
+    const prefix = `${CDRAGON_BASE}/plugins/rcp-be-lol-game-data/global/default/content/src/leagueclient/gamemodeassets`;
+    switch (mode) {
+      case "sr":
+        return {
+          primary: `${prefix}/classic_sru/img/parties-background.jpg`,
+          secondary: `${prefix}/classic_sru/img/gameflow-background.jpg`,
+          fallback: GAME_MODE_CARD_ART_SVGS.sr,
+        };
+      case "aram":
+        return {
+          primary: `${prefix}/aram/img/parties-background.jpg`,
+          secondary: `${prefix}/aram/img/gameflow-background.jpg`,
+          fallback: GAME_MODE_CARD_ART_SVGS.aram,
+        };
+      case "featured":
+        return {
+          primary: `${prefix}/cherry/img/parties-background.jpg`,
+          secondary: `${prefix}/urf/img/parties-background.jpg`,
+          fallback: GAME_MODE_CARD_ART_SVGS.featured,
+        };
+      case "training":
+      case "custom":
+      default:
+        return {
+          primary: `${prefix}/practicetool/img/parties-background.jpg`,
+          secondary: `${prefix}/classic_sru/img/gameflow-background.jpg`,
+          fallback: GAME_MODE_CARD_ART_SVGS[mode] ?? GAME_MODE_CARD_ART_SVGS.training,
+        };
+    }
+  }
+
+  getGameModeCrestUrl(mode: GameModeAssetKey, active = true): ResolvedAssetUrl {
+    const prefix = `${CDRAGON_BASE}/plugins/rcp-be-lol-game-data/global/default/content/src/leagueclient/gamemodeassets`;
+    const iconFile = active
+      ? "game-select-icon-active.png"
+      : "game-select-icon-default.png";
+
+    switch (mode) {
+      case "sr":
+        return {
+          primary: `${prefix}/classic_sru/img/${iconFile}`,
+          secondary: `${prefix}/classic_sru/img/game-select-icon-hover.png`,
+          fallback: GAME_MODE_CREST_SVGS.sr,
+        };
+      case "aram":
+        return {
+          primary: `${prefix}/aram/img/${iconFile}`,
+          secondary: `${prefix}/aram/img/game-select-icon-hover.png`,
+          fallback: GAME_MODE_CREST_SVGS.aram,
+        };
+      case "featured":
+        return {
+          primary: `${prefix}/cherry/img/${iconFile}`,
+          secondary: `${prefix}/gamemodex/img/game-select-icon-active.png`,
+          fallback: GAME_MODE_CREST_SVGS.featured,
+        };
+      case "training":
+      case "custom":
+      default:
+        return {
+          primary: `${prefix}/practicetool/img/${iconFile}`,
+          secondary: `${prefix}/classic_sru/img/game-select-icon-default.png`,
+          fallback: GAME_MODE_CREST_SVGS[mode] ?? GAME_MODE_CREST_SVGS.training,
+        };
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Catalog Lookup Helpers
   // ---------------------------------------------------------------------------
@@ -1069,3 +1140,12 @@ export const getItemIconUrl = (itemId: number): ResolvedAssetUrl =>
 
 export const getProfileIconUrl = (iconId: number): ResolvedAssetUrl =>
   cdnAssets.getProfileIconUrl(iconId);
+
+export const getGameModeCardArtUrl = (
+  mode: GameModeAssetKey
+): ResolvedAssetUrl => cdnAssets.getGameModeCardArtUrl(mode);
+
+export const getGameModeCrestUrl = (
+  mode: GameModeAssetKey,
+  active = true
+): ResolvedAssetUrl => cdnAssets.getGameModeCrestUrl(mode, active);

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   EMOTE_WHEEL_SLOTS,
   parsePairingInput,
+  type AvailableBotChampion,
   type BlockedPlayer,
   type BridgeSettings,
   type ChampSelectSession,
@@ -148,7 +149,13 @@ export function isConnectivityErrorMessage(text: string): boolean {
 
 function sanitizeToastBody(body?: string): string | undefined {
   if (!body) return undefined;
-  const cleaned = body.replace(/\s*\(RPC\s+['"][^'"]+['"]\)/gi, "").trim();
+  let cleaned = body.replace(/\s*\(RPC\s+['"][^'"]+['"]\)/gi, "").trim();
+  if (/INVALID_LOBBY/i.test(cleaned)) {
+    cleaned =
+      "League Client couldn't open that lobby right now — try leaving any open lobby first.";
+  } else if (/QPInvalidPositionSelectionRestriction/i.test(cleaned)) {
+    cleaned = "Choose two different lanes before starting matchmaking.";
+  }
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
@@ -387,6 +394,8 @@ const INITIAL_DOMAIN_STATE = {
   equippedWardSkinId: 0,
   emoteWheel: createEmptyEmoteWheel(),
   settings: { ...DEFAULT_SETTINGS },
+  availableBots: [] as AvailableBotChampion[],
+  botLaneAssignments: {} as Record<string, PositionPreference>,
   selectedMatchDetails: null as MatchHistoryGame | null,
   selectedMatchDetail: null as MatchHistoryGame | null,
   loadingMatchDetails: false,
@@ -472,6 +481,8 @@ export interface RiftStoreState {
   equippedWardSkinId: number;
   emoteWheel: Record<EmoteWheelSlot, number | null>;
   settings: BridgeSettings;
+  availableBots: AvailableBotChampion[];
+  botLaneAssignments: Record<string, PositionPreference>;
 
   // Core lifecycle & state management
   connectWithPairingInput: (input: string) => Promise<boolean>;
@@ -512,6 +523,24 @@ export interface RiftStoreState {
 
   // Lobby & matchmaking
   createLobby: (queueId: number) => Promise<LobbyState | null>;
+  createCustomLobby: (
+    params: RpcParams<"lobby.createCustom">
+  ) => Promise<LobbyState | null>;
+  switchCustomTeam: () => Promise<{ ok: true } | null>;
+  fetchAvailableBots: () => Promise<AvailableBotChampion[]>;
+  addCustomBot: (params: {
+    championId: number;
+    botDifficulty: string;
+    teamId: "100" | "200";
+    position?: PositionPreference;
+  }) => Promise<{ ok: true } | null>;
+  removeCustomBot: (params: {
+    botId: string;
+    championId?: number;
+    teamId?: "100" | "200";
+  }) => Promise<{ ok: true } | null>;
+  setBotLaneAssignment: (botKey: string, position: PositionPreference) => void;
+  startCustomChampSelect: () => Promise<{ ok: true } | null>;
   leaveLobby: () => Promise<{ ok: true } | null>;
   setPositions: (
     firstPreference: PositionPreference,
@@ -642,7 +671,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     deviceToken: storage.getItem(STORAGE_KEYS.deviceToken),
     isSyncing: false,
 
-    activeTab: "play",
+    activeTab: "profile",
     hapticsEnabled: readBoolPref(STORAGE_KEYS.hapticsEnabled, true),
     soundEnabled: readBoolPref(STORAGE_KEYS.soundEnabled, true),
     toasts: [],
@@ -871,6 +900,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       storage.removeItem(STORAGE_KEYS.cachedProfile);
       set({
         ...INITIAL_DOMAIN_STATE,
+        activeTab: "profile",
         connectionMode: "disconnected",
         connectionError: null,
         errorBanner: null,
@@ -1565,16 +1595,119 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         () => ({}),
         async () => {
           const lobby = await get().rpc("lobby.create", { queueId });
-          set({ lobby });
+          set({ lobby, activeTab: "play" });
           return lobby;
         },
         "Failed to create lobby"
       );
     },
 
+    createCustomLobby: async (
+      params: RpcParams<"lobby.createCustom">
+    ): Promise<LobbyState | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const lobby = await get().rpc("lobby.createCustom", params);
+          set({ lobby, activeTab: "play" });
+          return lobby;
+        },
+        "Failed to create custom lobby"
+      );
+    },
+
+    switchCustomTeam: async (): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const res = await get().rpc("lobby.switchCustomTeam");
+          return res;
+        },
+        "Failed to switch team"
+      );
+    },
+
+    fetchAvailableBots: async (): Promise<AvailableBotChampion[]> => {
+      try {
+        const bots = await get().rpc("lobby.getAvailableBots");
+        if (Array.isArray(bots)) {
+          set({ availableBots: bots });
+          return bots;
+        }
+        return get().availableBots;
+      } catch {
+        return get().availableBots;
+      }
+    },
+
+    addCustomBot: async (params: {
+      championId: number;
+      botDifficulty: string;
+      teamId: "100" | "200";
+      position?: PositionPreference;
+    }): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const res = await get().rpc("lobby.addCustomBot", {
+            championId: params.championId,
+            botDifficulty: params.botDifficulty,
+            teamId: params.teamId,
+          });
+          if (params.position && params.position !== "UNSELECTED") {
+            const fallbackKey = `${params.teamId}:${params.championId}`;
+            set((state) => ({
+              botLaneAssignments: {
+                ...state.botLaneAssignments,
+                [fallbackKey]: params.position!,
+              },
+            }));
+          }
+          return res;
+        },
+        "Failed to add bot"
+      );
+    },
+
+    removeCustomBot: async (params: {
+      botId: string;
+      championId?: number;
+      teamId?: "100" | "200";
+    }): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const res = await get().rpc("lobby.removeCustomBot", params);
+          return res;
+        },
+        "Failed to remove bot"
+      );
+    },
+
+    setBotLaneAssignment: (
+      botKey: string,
+      position: PositionPreference
+    ): void => {
+      triggerSelectionHaptic(get().hapticsEnabled);
+      set((state) => ({
+        botLaneAssignments: {
+          ...state.botLaneAssignments,
+          [botKey]: position,
+        },
+      }));
+    },
+
+    startCustomChampSelect: async (): Promise<{ ok: true } | null> => {
+      return get().executeOptimistic(
+        () => ({}),
+        () => get().rpc("lobby.startCustomChampSelect"),
+        "Failed to start custom match"
+      );
+    },
+
     leaveLobby: async (): Promise<{ ok: true } | null> => {
       return get().executeOptimistic(
-        () => ({ lobby: null, searchState: null }),
+        () => ({ lobby: null, searchState: null, botLaneAssignments: {} }),
         () => get().rpc("lobby.leave"),
         "Failed to leave lobby"
       );

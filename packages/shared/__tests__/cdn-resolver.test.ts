@@ -590,4 +590,27 @@ describe("@riftlink/shared cdn-resolver", () => {
       );
     });
   });
+
+  describe("getGameModeCardArtUrl & getGameModeCrestUrl", () => {
+    it("resolves official CommunityDragon map artwork and crests with inline SVG fallbacks", () => {
+      const service = new CdnAssetService();
+      const modes = ["sr", "aram", "featured", "training", "custom"] as const;
+
+      for (const mode of modes) {
+        const art = service.getGameModeCardArtUrl(mode);
+        expect(art.primary).toContain(CDRAGON_BASE);
+        expect(art.primary).toContain("gamemodeassets");
+        expect(art.fallback).toContain("data:image/svg+xml");
+
+        const activeCrest = service.getGameModeCrestUrl(mode, true);
+        expect(activeCrest.primary).toContain(CDRAGON_BASE);
+        expect(activeCrest.primary).toContain("game-select-icon-active.png");
+        expect(activeCrest.fallback).toContain("data:image/svg+xml");
+
+        const defaultCrest = service.getGameModeCrestUrl(mode, false);
+        expect(defaultCrest.primary).toContain("game-select-icon-default.png");
+        expect(defaultCrest.fallback).toContain("data:image/svg+xml");
+      }
+    });
+  });
 });

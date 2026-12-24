@@ -10,7 +10,9 @@ import {
 import {
   Award,
   BarChart3,
+  ChevronRight,
   Clock,
+  Play,
   RefreshCw,
   Shield,
   Swords,
@@ -22,7 +24,7 @@ import type {
   RankedQueueEntry,
   SummonerProfile,
 } from "@riftlink/shared";
-import { HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
+import { FONTS, HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
 import { useRiftStore } from "../state/store";
 import { useAssetsStore } from "../state/assets-store";
 import { CdnImage } from "../components/CdnImage";
@@ -278,10 +280,13 @@ export function ProfileScreen(): React.JSX.Element {
   const ranked = useRiftStore((s) => s.ranked);
   const matchHistory = useRiftStore((s) => s.matchHistory);
   const queues = useRiftStore((s) => s.queues);
+  const lobby = useRiftStore((s) => s.lobby);
+  const gameflowPhase = useRiftStore((s) => s.gameflowPhase);
   const lcuConnected = useRiftStore((s) => s.lcuConnected);
   const lastSyncedAt = useRiftStore((s) => s.lastSyncedAt);
   const selectedMatchDetail = useRiftStore((s) => s.selectedMatchDetail);
   const loadingMatchDetail = useRiftStore((s) => s.loadingMatchDetail);
+  const setActiveTab = useRiftStore((s) => s.setActiveTab);
   const resyncFullState = useRiftStore((s) => s.resyncFullState);
   const loadMatchDetails = useRiftStore((s) => s.loadMatchDetails);
   const clearMatchDetails = useRiftStore((s) => s.clearMatchDetails);
@@ -703,12 +708,50 @@ export function ProfileScreen(): React.JSX.Element {
       )
     : 1;
 
+  const playCtaTitle =
+    gameflowPhase === "Matchmaking"
+      ? "IN QUEUE"
+      : lobby !== null
+        ? "OPEN LOBBY"
+        : "PLAY";
+  const playCtaSubtitle =
+    gameflowPhase === "Matchmaking"
+      ? "Matchmaking active — tap to view lobby"
+      : lobby !== null
+        ? "Return to your active lobby & party"
+        : "Summoner's Rift, ARAM, Practice Tool & Custom";
+
   return (
     <View style={styles.root} testID="profile-screen">
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
       >
+        {/* 0. League Client PLAY Hero Shortcut */}
+        <Pressable
+          testID="profile-play-shortcut-btn"
+          accessibilityRole="button"
+          accessibilityLabel={playCtaTitle}
+          onPress={() => setActiveTab("play")}
+          style={({ pressed }: { pressed: boolean }) => [
+            styles.playHeroBtn,
+            pressed && styles.playHeroBtnPressed,
+          ]}
+        >
+          <View style={styles.playHeroIconRing}>
+            <Play size={22} color={HEXTECH.bg} fill={HEXTECH.bg} />
+          </View>
+          <View style={styles.playHeroTextCol}>
+            <Text style={styles.playHeroTitle}>{playCtaTitle}</Text>
+            <Text style={styles.playHeroSubtitle} numberOfLines={1}>
+              {playCtaSubtitle}
+            </Text>
+          </View>
+          <View style={styles.playHeroChevronWrap}>
+            <ChevronRight size={20} color={HEXTECH.goldLight} />
+          </View>
+        </Pressable>
+
         {/* 1. Summoner Banner */}
         <View style={styles.summonerCard}>
           {summoner ? (
@@ -1117,6 +1160,58 @@ const styles = StyleSheet.create({
     width: "100%",
     alignSelf: "center",
   },
+  playHeroBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+    backgroundColor: "rgba(10, 38, 60, 0.94)",
+    borderRadius: RADIUS.lg,
+    borderWidth: 1.5,
+    borderColor: HEXTECH.gold,
+    paddingVertical: 13,
+    paddingHorizontal: 15,
+    minHeight: 68,
+  },
+  playHeroBtnPressed: {
+    opacity: 0.88,
+    transform: [{ scale: 0.99 }],
+  },
+  playHeroIconRing: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: HEXTECH.cyan,
+    borderWidth: 2,
+    borderColor: HEXTECH.goldLight,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  playHeroTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  playHeroTitle: {
+    color: HEXTECH.goldLight,
+    fontFamily: FONTS.display,
+    fontSize: 20,
+    fontWeight: "800",
+    letterSpacing: 1.6,
+  },
+  playHeroSubtitle: {
+    color: HEXTECH.textSecondary,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  playHeroChevronWrap: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: "rgba(200, 170, 110, 0.16)",
+    borderWidth: 1,
+    borderColor: "rgba(200, 170, 110, 0.45)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
   summonerCard: {
     backgroundColor: TINT.cardGlass,
     borderWidth: 1,
@@ -1169,6 +1264,7 @@ const styles = StyleSheet.create({
   },
   gameNameText: {
     color: HEXTECH.goldLight,
+    fontFamily: FONTS.display,
     fontSize: 20,
     fontWeight: "800",
   },

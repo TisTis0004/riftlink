@@ -1,6 +1,6 @@
 import React from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import NodeWebSocket from "ws";
 import { DesktopBridge } from "@riftlink/desktop-bridge";
 import { cdnAssets } from "@riftlink/shared";
@@ -132,12 +132,11 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       expect(useRiftStore.getState().summoner?.gameName).toBe("HextechPilot");
 
       // =========================================================================
-      // 2. PROFILE & OP.GG ANALYTICS + 10-PLAYER BREAKDOWN SHEET
+      // 2. PROFILE AS MAIN HOME + PLAY SHORTCUT + OP.GG ANALYTICS & BREAKDOWN
       // =========================================================================
-      fireEvent.click(screen.getByTestId("nav-tab-profile"));
-
       await waitFor(() => {
         expect(screen.getByTestId("profile-screen")).toBeTruthy();
+        expect(screen.getByTestId("profile-play-shortcut-btn")).toBeTruthy();
       });
 
       const profileEl = screen.getByTestId("profile-screen");
@@ -170,9 +169,9 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       });
 
       // =========================================================================
-      // 3. LEAGUE PLAY HIERARCHY, LOBBY, LANES, QUEUE & INCOMING PARTY INVITES
+      // 3. PLAY SHORTCUT -> IMAGE 5 MODE PICKER -> CUSTOM LOBBY -> IMAGE 4 LOBBY & SMART LANE VALIDATION
       // =========================================================================
-      fireEvent.click(screen.getByTestId("nav-tab-lobby"));
+      fireEvent.click(screen.getByTestId("profile-play-shortcut-btn"));
 
       await waitFor(() => {
         expect(screen.getByTestId("lobby-screen")).toBeTruthy();
@@ -183,11 +182,50 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
         expect(screen.getByTestId("create-lobby-420")).toBeTruthy();
       });
 
-      // Switch to Training -> verify Practice Tool -> switch to ARAM -> switch back to SR
+      // Switch to Training & Custom -> verify BOTH Practice Tool & Custom Game
       fireEvent.click(screen.getByTestId("mode-card-training"));
       await waitFor(() => {
         expect(screen.getByTestId("create-lobby--1")).toBeTruthy();
+        expect(screen.getByTestId("create-lobby--2")).toBeTruthy();
       });
+
+      // Enter Custom Game -> verify dedicated Custom Lobby page with team switch & AI bot management
+      fireEvent.click(screen.getByTestId("create-lobby--2"));
+      await waitFor(() => {
+        expect(screen.getByTestId("custom-lobby-section")).toBeTruthy();
+        expect(screen.getByTestId("custom-team-100")).toBeTruthy();
+        expect(screen.getByTestId("custom-team-200")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("custom-switch-team-btn"));
+      await waitFor(() => {
+        expect(useRiftStore.getState().lobby?.localMember.teamId).toBe(200);
+      });
+
+      fireEvent.click(screen.getByTestId("open-add-bot-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("add-bot-sheet")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("bot-team-100"));
+      fireEvent.click(screen.getByTestId("bot-lane-TOP"));
+      fireEvent.click(screen.getByTestId("bot-diff-EASY"));
+      fireEvent.click(screen.getByTestId("bot-champ-103"));
+      fireEvent.click(screen.getByTestId("confirm-add-bot-btn"));
+
+      await waitFor(() => {
+        const blueTeam =
+          useRiftStore.getState().lobby?.gameConfig.customTeam100 ?? [];
+        expect(blueTeam.some((m) => m.isBot && m.botChampionId === 103)).toBe(
+          true
+        );
+      });
+
+      // Leave Custom Game back to mode picker
+      fireEvent.click(screen.getByTestId("leave-lobby-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("queue-picker-section")).toBeTruthy();
+      });
+
       fireEvent.click(screen.getByTestId("mode-card-aram"));
       await waitFor(() => {
         expect(screen.getByTestId("create-lobby-450")).toBeTruthy();
@@ -201,10 +239,24 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
 
       await waitFor(() => {
         expect(screen.getByTestId("active-lobby-section")).toBeTruthy();
+        expect(screen.getByTestId("leader-ribbon")).toBeTruthy();
+        expect(screen.getByTestId("dock-primary-role-btn")).toBeTruthy();
+      });
+
+      // Verify clean member display name without #TAG clutter
+      expect(screen.getByTestId("active-lobby-section").textContent).toContain(
+        "HextechPilot"
+      );
+      expect(
+        screen.getByTestId("active-lobby-section").textContent
+      ).not.toContain("#NA1");
+
+      // Open Role Picker from bottom dock and pick Mid + Top
+      fireEvent.click(screen.getByTestId("dock-primary-role-btn"));
+      await waitFor(() => {
         expect(screen.getByTestId("position-selector-section")).toBeTruthy();
       });
 
-      // Select Primary (Mid) and Secondary (Top) lanes
       fireEvent.click(screen.getByTestId("primary-pos-MIDDLE"));
       fireEvent.click(screen.getByTestId("secondary-pos-TOP"));
 
@@ -212,6 +264,53 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
         const lm = useRiftStore.getState().lobby?.localMember;
         expect(lm?.firstPositionPreference).toBe("MIDDLE");
         expect(lm?.secondPositionPreference).toBe("TOP");
+      });
+
+      fireEvent.click(screen.getByTestId("role-picker-done-btn"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("position-selector-section")).toBeNull();
+      });
+
+      // Smart lane overlap validation: simulate teammate with (TOP, MIDDLE) + raw LCU code
+      const snapshotBeforeOverlap = useRiftStore.getState().lobby!;
+      act(() => {
+        useRiftStore.setState({
+          lobby: {
+            ...snapshotBeforeOverlap,
+            restrictions: [
+              { restrictionCode: "QPInvalidPositionSelectionRestriction" },
+            ],
+            members: [
+              snapshotBeforeOverlap.localMember,
+              {
+                ...snapshotBeforeOverlap.localMember,
+                summonerId: 2002,
+                puuid: "duo-puuid-2002",
+                summonerName: "DuoPartner",
+                gameName: "DuoPartner",
+                isLeader: false,
+                firstPositionPreference: "TOP",
+                secondPositionPreference: "MIDDLE",
+              },
+            ],
+          },
+        });
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("find-match-btn").getAttribute("aria-disabled")
+        ).toBe("true");
+        const note = screen.getByTestId("find-match-restriction-note");
+        expect(note.textContent).toMatch(/lane variety|Mid\/Top/i);
+        expect(
+          screen.getByTestId("lobby-screen").textContent
+        ).not.toContain("QPInvalidPositionSelectionRestriction");
+      });
+
+      // Restore clean solo lobby before starting queue
+      act(() => {
+        useRiftStore.setState({ lobby: snapshotBeforeOverlap });
       });
 
       // Start queue -> Cancel queue
@@ -357,6 +456,16 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       // Verify animated glowing active-turn ring is shown around active local drafter
       const localCellId = useRiftStore.getState().champSelect!.localPlayerCellId;
       expect(screen.getByTestId(`active-turn-ring-${localCellId}`)).toBeTruthy();
+
+      // Verify attributed top bans strip (clear portraits + banner labels) and zero "HOVER" overlay
+      expect(screen.getByTestId("ally-ban-slot-0")).toBeTruthy();
+      expect(screen.getByTestId("enemy-ban-slot-0")).toBeTruthy();
+      expect(
+        screen.getByTestId("champ-select-bans-strip").textContent
+      ).toContain("YOU");
+      expect(
+        screen.getByTestId("champ-select-screen").textContent
+      ).not.toContain("HOVER");
 
       // Verify banned (Zed 238, Yasuo 157) and picked (Lee Sin 64, Aatrox 266) cells are disabled
       const zedCell = screen.getByTestId("champ-cell-238");

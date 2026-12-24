@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CUSTOM_GAME_QUEUE_ID,
   PRACTICE_TOOL_QUEUE_ID,
   filterAndNormalizeQueues,
   getCleanQueueDisplayName,
@@ -70,6 +71,7 @@ describe("Curated League queue filtering & Practice Tool naming", () => {
     ).toBe(false);
 
     expect(getCleanQueueDisplayName(PRACTICE_TOOL_QUEUE_ID)).toBe("Practice Tool");
+    expect(getCleanQueueDisplayName(CUSTOM_GAME_QUEUE_ID)).toBe("Custom Game");
     expect(getCleanQueueDisplayName(0, null, "PRACTICETOOL")).toBe("Practice Tool");
     expect(getCleanQueueDisplayName(480)).toBe("Swiftplay");
     expect(getCleanQueueDisplayName(420)).toBe("Ranked Solo/Duo");

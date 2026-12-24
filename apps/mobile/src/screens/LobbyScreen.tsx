@@ -1,29 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
+  type ViewStyle,
 } from "react-native";
 import {
-  AlertTriangle,
   Check,
-  CheckCircle2,
-  Clock,
-  Compass,
+  ChevronRight,
   Crown,
   Flame,
-  LogOut,
+  Layers,
   Play,
+  Plus,
   Search,
-  Shield,
-  Snowflake,
   Sparkles,
   Swords,
   Target,
-  Trophy,
+  User,
   UserMinus,
   UserPlus,
   Users,
@@ -31,60 +29,27 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  CUSTOM_GAME_QUEUE_ID,
   KNOWN_QUEUE_CATALOG,
   PRACTICE_TOOL_QUEUE_ID,
   filterAndNormalizeQueues,
   getCleanQueueDisplayName,
   type Friend,
+  type GameModeAssetKey,
   type GameQueue,
   type LobbyInvitation,
   type LobbyMember,
+  type LobbyState,
   type PositionPreference,
+  type RankedStats,
   type ReceivedInvitation,
 } from "@riftlink/shared";
-import { HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
+import { FONTS, HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
 import { useRiftStore } from "../state/store";
 import { useAssetsStore } from "../state/assets-store";
 import { CdnImage } from "../components/CdnImage";
 import { BottomSheet } from "../components/BottomSheet";
-
-const ACCENT_SOFT = {
-  cardGlass: "rgba(9, 20, 40, 0.84)",
-  elevatedGlass: "rgba(15, 31, 56, 0.82)",
-  dockGlass: "rgba(9, 20, 40, 0.94)",
-  gold: "rgba(200, 170, 110, 0.16)",
-  cyan: "rgba(10, 200, 185, 0.16)",
-  crimson: "rgba(232, 64, 87, 0.16)",
-  green: "rgba(34, 197, 94, 0.16)",
-  amber: "rgba(245, 158, 11, 0.16)",
-  inputBg: "rgba(5, 16, 31, 0.9)",
-} as const;
-
-const COLORS = {
-  bgDeep: HEXTECH.bg,
-  bgSurface: ACCENT_SOFT.cardGlass,
-  bgElevated: ACCENT_SOFT.elevatedGlass,
-  bgCard: ACCENT_SOFT.cardGlass,
-  bgInput: ACCENT_SOFT.inputBg,
-  border: HEXTECH.border,
-  borderGold: HEXTECH.borderGold,
-  gold: HEXTECH.gold,
-  goldBright: HEXTECH.goldLight,
-  goldSoft: ACCENT_SOFT.gold,
-  cyan: HEXTECH.cyan,
-  cyanDark: HEXTECH.cyanDark,
-  cyanSoft: ACCENT_SOFT.cyan,
-  crimson: HEXTECH.crimson,
-  crimsonDark: HEXTECH.crimson,
-  crimsonSoft: ACCENT_SOFT.crimson,
-  emerald: HEXTECH.green,
-  emeraldSoft: ACCENT_SOFT.green,
-  amber: HEXTECH.amber,
-  amberSoft: ACCENT_SOFT.amber,
-  textPrimary: HEXTECH.text,
-  textSecondary: HEXTECH.textSecondary,
-  textMuted: HEXTECH.textMuted,
-} as const;
+import { CustomGameLobbyView } from "../components/CustomGameLobbyView";
 
 type PlayModeKey = "sr" | "aram" | "other" | "training";
 
@@ -95,52 +60,15 @@ interface DisplayQueueItem {
   teamSizeLabel: string;
   isRanked: boolean;
   disabledOffline: boolean;
+  iconKind: "play" | "draft" | "solo" | "flex" | "aram" | "featured" | "training" | "custom";
 }
 
-const OFFLINE_SR_QUEUES: readonly DisplayQueueItem[] = [
-  {
-    id: 490,
-    title: "Quickplay",
-    subtitle: "Pick your champ & jump straight into Summoner's Rift",
-    teamSizeLabel: "5v5",
-    isRanked: false,
-    disabledOffline: true,
-  },
-  {
-    id: 400,
-    title: "Draft Pick",
-    subtitle: "5v5 Normal Draft with bans and role selection",
-    teamSizeLabel: "5v5",
-    isRanked: false,
-    disabledOffline: true,
-  },
-  {
-    id: 420,
-    title: "Ranked Solo/Duo",
-    subtitle: "Climb the competitive ladder solo or with a duo",
-    teamSizeLabel: "5v5",
-    isRanked: true,
-    disabledOffline: true,
-  },
-  {
-    id: 440,
-    title: "Ranked Flex 5v5",
-    subtitle: "Competitive ranked queue for 1, 2, 3, or 5 players",
-    teamSizeLabel: "5v5",
-    isRanked: true,
-    disabledOffline: true,
-  },
-];
-
-const OFFLINE_ARAM_QUEUES: readonly DisplayQueueItem[] = [
-  {
-    id: 450,
-    title: "ARAM",
-    subtitle: "All Random All Mid on Howling Abyss",
-    teamSizeLabel: "5v5",
-    isRanked: false,
-    disabledOffline: true,
-  },
+const FIVE_LANES: readonly PositionPreference[] = [
+  "TOP",
+  "JUNGLE",
+  "MIDDLE",
+  "BOTTOM",
+  "UTILITY",
 ];
 
 const SELECTABLE_POSITIONS: ReadonlyArray<{
@@ -154,6 +82,238 @@ const SELECTABLE_POSITIONS: ReadonlyArray<{
   { key: "UTILITY", label: "Support" },
   { key: "FILL", label: "Fill" },
 ];
+
+const OFFLINE_SR_QUEUES: readonly DisplayQueueItem[] = [
+  {
+    id: 480,
+    title: "Swiftplay",
+    subtitle: "Swiftplay",
+    teamSizeLabel: "5v5",
+    isRanked: false,
+    disabledOffline: true,
+    iconKind: "play",
+  },
+  {
+    id: 400,
+    title: "Normal",
+    subtitle: "Draft Pick",
+    teamSizeLabel: "5v5",
+    isRanked: false,
+    disabledOffline: true,
+    iconKind: "draft",
+  },
+  {
+    id: 420,
+    title: "Ranked Solo/Duo",
+    subtitle: "Ranked Solo/Duo",
+    teamSizeLabel: "5v5",
+    isRanked: true,
+    disabledOffline: true,
+    iconKind: "solo",
+  },
+  {
+    id: 440,
+    title: "Ranked Flex",
+    subtitle: "Ranked Flex 5v5",
+    teamSizeLabel: "5v5",
+    isRanked: true,
+    disabledOffline: true,
+    iconKind: "flex",
+  },
+];
+
+const OFFLINE_ARAM_QUEUES: readonly DisplayQueueItem[] = [
+  {
+    id: 450,
+    title: "ARAM",
+    subtitle: "Howling Abyss — 5v5 All Random All Mid",
+    teamSizeLabel: "5v5",
+    isRanked: false,
+    disabledOffline: true,
+    iconKind: "aram",
+  },
+];
+
+export interface LobbyQueueReadiness {
+  canQueue: boolean;
+  guidanceNote: string | null;
+}
+
+function canAssignAllFiveLanes(humans: readonly LobbyMember[]): boolean {
+  const options = humans.map((m) => {
+    const first = m.firstPositionPreference;
+    const second = m.secondPositionPreference;
+    if (first === "FILL" || second === "FILL") {
+      return [...FIVE_LANES];
+    }
+    const allowed: PositionPreference[] = [];
+    if (FIVE_LANES.includes(first)) allowed.push(first);
+    if (FIVE_LANES.includes(second) && !allowed.includes(second)) {
+      allowed.push(second);
+    }
+    return allowed;
+  });
+
+  const used = new Set<PositionPreference>();
+  const dfs = (idx: number): boolean => {
+    if (idx === options.length) return true;
+    for (const lane of options[idx]) {
+      if (used.has(lane)) continue;
+      used.add(lane);
+      if (dfs(idx + 1)) return true;
+      used.delete(lane);
+    }
+    return false;
+  };
+  return dfs(0);
+}
+
+function translateLcuRestriction(code: string): string {
+  if (/Position|Role/i.test(code)) {
+    return "Adjust your party's lane selections so teammates cover enough different roles.";
+  }
+  if (/Rank|Tier|Division|Premade/i.test(code)) {
+    return "Party size or rank difference isn't eligible for this ranked queue.";
+  }
+  if (/Penalty|Dodge|Leaver/i.test(code)) {
+    return "A player in the lobby currently has a matchmaking cooldown timer.";
+  }
+  if (/Level/i.test(code)) {
+    return "A player in the lobby doesn't meet the level requirement for this mode.";
+  }
+  return "Your party isn't ready to queue yet — check everyone's lane selections.";
+}
+
+/**
+ * Evaluates whether the lobby can legally enter matchmaking, enforcing Riot's
+ * solo & party lane variety rules and translating any LCU restrictions into
+ * clear, non-technical guidance (never exposing raw LCU restriction codes).
+ */
+export function evaluateLobbyQueueReadiness(
+  lobby: LobbyState | null,
+  isSearching: boolean
+): LobbyQueueReadiness {
+  if (!lobby || isSearching) {
+    return { canQueue: false, guidanceNote: null };
+  }
+
+  const localFirst = lobby.localMember.firstPositionPreference;
+  const localSecond = lobby.localMember.secondPositionPreference;
+  const localIsLeader = Boolean(lobby.localMember.isLeader);
+
+  if (lobby.gameConfig.showPositionSelector) {
+    const localIncomplete =
+      !localFirst ||
+      localFirst === "UNSELECTED" ||
+      (localFirst !== "FILL" && (!localSecond || localSecond === "UNSELECTED"));
+    if (localIncomplete) {
+      return {
+        canQueue: false,
+        guidanceNote: localIsLeader
+          ? "Select both a primary and secondary lane before finding a match."
+          : "Select your primary and secondary lanes while waiting for the leader.",
+      };
+    }
+
+    if (localFirst !== "FILL" && localFirst === localSecond) {
+      return {
+        canQueue: false,
+        guidanceNote: "Your primary and secondary lanes must be different.",
+      };
+    }
+
+    const humans = lobby.members.filter((m) => !m.isBot);
+    for (const member of humans) {
+      const f = member.firstPositionPreference;
+      const s = member.secondPositionPreference;
+      if (
+        !f ||
+        f === "UNSELECTED" ||
+        (f !== "FILL" && (!s || s === "UNSELECTED")) ||
+        (f !== "FILL" && f === s)
+      ) {
+        return {
+          canQueue: false,
+          guidanceNote:
+            "Waiting for everyone in the lobby to pick two different lanes.",
+        };
+      }
+    }
+
+    // Party lane variety validation:
+    // - For 2..4 players: every subset of size k >= 2 without FILL must cover at least k + 1 unique lanes
+    //   (e.g., 2 players picking (Mid, Top) and (Top, Mid) only cover 2 lanes instead of 3).
+    // - For 5 players: players must be assignable across all 5 distinct lanes.
+    if (humans.length >= 2 && humans.length <= 4) {
+      const totalMasks = 1 << humans.length;
+      for (let mask = 1; mask < totalMasks; mask++) {
+        const subset: LobbyMember[] = [];
+        for (let i = 0; i < humans.length; i++) {
+          if (mask & (1 << i)) subset.push(humans[i]);
+        }
+        if (subset.length < 2) continue;
+
+        const hasFill = subset.some(
+          (m) =>
+            m.firstPositionPreference === "FILL" ||
+            m.secondPositionPreference === "FILL"
+        );
+        if (hasFill) continue;
+
+        const uniqueLanes = new Set<PositionPreference>();
+        for (const m of subset) {
+          if (FIVE_LANES.includes(m.firstPositionPreference)) {
+            uniqueLanes.add(m.firstPositionPreference);
+          }
+          if (FIVE_LANES.includes(m.secondPositionPreference)) {
+            uniqueLanes.add(m.secondPositionPreference);
+          }
+        }
+        if (uniqueLanes.size < subset.length + 1) {
+          return {
+            canQueue: false,
+            guidanceNote:
+              "Your party needs more lane variety — teammates can't share the exact same lane pair (like Mid/Top and Top/Mid).",
+          };
+        }
+      }
+    } else if (humans.length === 5) {
+      if (!canAssignAllFiveLanes(humans)) {
+        return {
+          canQueue: false,
+          guidanceNote:
+            "Your 5-player party needs to cover all 5 lanes before starting matchmaking.",
+        };
+      }
+    }
+  }
+
+  if (!localIsLeader) {
+    return {
+      canQueue: false,
+      guidanceNote: "Waiting for the lobby leader to start matchmaking.",
+    };
+  }
+
+  if (lobby.restrictions && lobby.restrictions.length > 0) {
+    return {
+      canQueue: false,
+      guidanceNote: translateLcuRestriction(
+        lobby.restrictions[0].restrictionCode || ""
+      ),
+    };
+  }
+
+  if (lobby.canStartActivity === false) {
+    return {
+      canQueue: false,
+      guidanceNote:
+        "Your lobby isn't ready to start matchmaking yet — check everyone's selected lanes.",
+    };
+  }
+
+  return { canQueue: true, guidanceNote: null };
+}
 
 function isCoopQueue(queue: GameQueue): boolean {
   const known = KNOWN_QUEUE_CATALOG[queue.id];
@@ -193,20 +353,23 @@ function isSummonersRiftPvpQueue(queue: GameQueue): boolean {
   );
 }
 
-function toDisplayQueue(
-  queue: GameQueue,
-  overrideTitle?: string,
-  overrideSubtitle?: string
-): DisplayQueueItem {
+function pickQueueIconKind(queue: GameQueue): DisplayQueueItem["iconKind"] {
+  if (queue.id === 420) return "solo";
+  if (queue.id === 440) return "flex";
+  if (queue.id === 400) return "draft";
+  if (queue.id === 480 || queue.id === 490 || queue.id === 430) return "play";
+  if (isAramQueue(queue)) return "aram";
+  return "featured";
+}
+
+function toDisplayQueue(queue: GameQueue): DisplayQueueItem {
   const known = KNOWN_QUEUE_CATALOG[queue.id];
   const title =
-    overrideTitle ||
     known?.title ||
     queue.name ||
     queue.shortName ||
     getCleanQueueDisplayName(queue.id, queue);
   const rawDesc =
-    overrideSubtitle ||
     known?.subtitle ||
     (queue.description && queue.description.trim() !== title.trim()
       ? queue.description.trim()
@@ -228,6 +391,7 @@ function toDisplayQueue(
     teamSizeLabel,
     isRanked,
     disabledOffline: false,
+    iconKind: pickQueueIconKind(queue),
   };
 }
 
@@ -241,27 +405,26 @@ function formatTimer(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
-function formatMemberName(member: LobbyMember): string {
+function cleanLobbyMemberName(member: LobbyMember): string {
   if (member.gameName && member.gameName.trim().length > 0) {
-    return member.tagLine ? `${member.gameName} #${member.tagLine}` : member.gameName;
+    return member.gameName.trim();
   }
-  return member.summonerName || `Summoner #${member.summonerId}`;
+  const stripped = (member.summonerName || "").split("#")[0]?.trim();
+  return stripped || "Summoner";
 }
 
 function formatInviterName(inv: ReceivedInvitation): string {
   if (inv.fromGameName && inv.fromGameName.trim().length > 0) {
-    return inv.fromTagLine
-      ? `${inv.fromGameName} #${inv.fromTagLine}`
-      : inv.fromGameName;
+    return inv.fromGameName.trim();
   }
-  return inv.fromSummonerName || `Summoner #${inv.fromSummonerId}`;
+  return (inv.fromSummonerName || "Summoner").split("#")[0].trim();
 }
 
-function formatFriendRiotId(friend: Friend): string {
+function formatFriendName(friend: Friend): string {
   if (friend.gameName && friend.gameName.trim().length > 0) {
-    return friend.gameTag ? `${friend.gameName} #${friend.gameTag}` : friend.gameName;
+    return friend.gameName.trim();
   }
-  return friend.name || `Summoner #${friend.summonerId}`;
+  return (friend.name || "Summoner").split("#")[0].trim();
 }
 
 function formatGameModeLabel(mode: string): string {
@@ -273,8 +436,6 @@ function formatGameModeLabel(mode: string): string {
       return "Howling Abyss";
     case "CHERRY":
       return "Arena";
-    case "TFT":
-      return "Teamfight Tactics";
     case "URF":
       return "URF";
     case "ULTBOOK":
@@ -282,29 +443,86 @@ function formatGameModeLabel(mode: string): string {
     case "SWIFTPLAY":
       return "Swiftplay";
     case "PRACTICETOOL":
-      return "Sandbox";
+      return "Practice Tool";
     default:
       return mode || "Special Mode";
   }
+}
+
+function getLocalRankSubtitle(
+  ranked: RankedStats | null,
+  level: number
+): string {
+  const solo = ranked?.queueMap?.["RANKED_SOLO_5x5"];
+  const highest = solo && solo.tier !== "UNRANKED" ? solo : ranked?.highestRankedEntry;
+  if (highest && highest.tier && highest.tier !== "UNRANKED") {
+    const apex =
+      highest.tier === "MASTER" ||
+      highest.tier === "GRANDMASTER" ||
+      highest.tier === "CHALLENGER";
+    return apex || !highest.division
+      ? highest.tier
+      : `${highest.tier} ${highest.division}`;
+  }
+  return `LEVEL ${level || 1}`;
+}
+
+function getLobbyAssetKey(lobby: LobbyState): GameModeAssetKey {
+  const mode = (lobby.gameConfig.gameMode || "").toUpperCase();
+  if (mode === "PRACTICETOOL") return "training";
+  if (lobby.gameConfig.isCustom) return "custom";
+  if (lobby.gameConfig.mapId === 12 || mode === "ARAM") return "aram";
+  if (
+    mode === "CHERRY" ||
+    mode === "URF" ||
+    mode === "ONEFORALL" ||
+    mode === "NEXUSBLITZ" ||
+    mode === "ULTBOOK"
+  ) {
+    return "featured";
+  }
+  return "sr";
 }
 
 function getPresenceDotColor(availability: string): string {
   switch (availability) {
     case "chat":
     case "mobile":
-      return COLORS.emerald;
+      return HEXTECH.green;
     case "dnd":
-      return COLORS.cyan;
+      return HEXTECH.cyan;
     case "away":
-      return COLORS.amber;
+      return HEXTECH.amber;
     default:
-      return COLORS.textMuted;
+      return HEXTECH.textMuted;
+  }
+}
+
+function renderQueueOptionIcon(kind: DisplayQueueItem["iconKind"]): React.JSX.Element {
+  switch (kind) {
+    case "play":
+      return <Play size={18} color={HEXTECH.gold} fill={HEXTECH.gold} />;
+    case "draft":
+      return <Layers size={18} color={HEXTECH.gold} />;
+    case "solo":
+      return <Crown size={18} color={HEXTECH.gold} />;
+    case "flex":
+      return <Users size={18} color={HEXTECH.gold} />;
+    case "aram":
+      return <Swords size={18} color={HEXTECH.gold} />;
+    case "training":
+      return <Target size={18} color={HEXTECH.gold} />;
+    case "custom":
+      return <Swords size={18} color={HEXTECH.gold} />;
+    case "featured":
+    default:
+      return <Flame size={18} color={HEXTECH.gold} />;
   }
 }
 
 export function LobbyScreen(): React.JSX.Element {
   const gameflowPhase = useRiftStore((s) => s.gameflowPhase);
-  const summoner = useRiftStore((s) => s.summoner);
+  const ranked = useRiftStore((s) => s.ranked);
   const queues = useRiftStore((s) => s.queues);
   const lobby = useRiftStore((s) => s.lobby);
   const lcuConnected = useRiftStore((s) => s.lcuConnected);
@@ -328,6 +546,7 @@ export function LobbyScreen(): React.JSX.Element {
 
   const [selectedMode, setSelectedMode] = useState<PlayModeKey>("sr");
   const [inviteSheetOpen, setInviteSheetOpen] = useState(false);
+  const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [inviteSearch, setInviteSearch] = useState("");
   const [creatingQueueId, setCreatingQueueId] = useState<number | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
@@ -338,7 +557,6 @@ export function LobbyScreen(): React.JSX.Element {
       gameflowPhase === "Matchmaking"
   );
 
-  // Sync ticking elapsed matchmaking timer with searchState.timeInQueue
   useEffect(() => {
     if (!isSearching) {
       setElapsedSeconds(0);
@@ -379,18 +597,26 @@ export function LobbyScreen(): React.JSX.Element {
     return filterAndNormalizeQueues(queues);
   }, [queues]);
 
-  // Step 2 queues organized cleanly in official League client hierarchy
   const modeQueues = useMemo<DisplayQueueItem[]>(() => {
     if (selectedMode === "training") {
       return [
         {
           id: PRACTICE_TOOL_QUEUE_ID,
           title: "Practice Tool",
-          subtitle:
-            "Solo sandbox on Summoner's Rift — test champions, combos & builds",
-          teamSizeLabel: "1v1",
+          subtitle: "Sandbox on Summoner's Rift — test champions, combos & bots",
+          teamSizeLabel: "5v5",
           isRanked: false,
           disabledOffline: !lcuConnected,
+          iconKind: "training",
+        },
+        {
+          id: CUSTOM_GAME_QUEUE_ID,
+          title: "Custom Game",
+          subtitle: "5v5 custom teams — invite friends, switch sides & add bots",
+          teamSizeLabel: "5v5",
+          isRanked: false,
+          disabledOffline: !lcuConnected,
+          iconKind: "custom",
         },
       ];
     }
@@ -430,7 +656,6 @@ export function LobbyScreen(): React.JSX.Element {
         .map((q) => toDisplayQueue(q));
     }
 
-    // "other": Rotating/Featured modes (Arena, URF, etc.) + Co-op vs. AI
     const otherPool = availableQueues.filter(
       (q) => !isSummonersRiftPvpQueue(q) && !isAramQueue(q)
     );
@@ -484,9 +709,25 @@ export function LobbyScreen(): React.JSX.Element {
           avail === "chat" ? 0 : avail === "mobile" ? 1 : avail === "away" ? 2 : 3;
         const diff = rank(a.availability) - rank(b.availability);
         if (diff !== 0) return diff;
-        return formatFriendRiotId(a).localeCompare(formatFriendRiotId(b));
+        return formatFriendName(a).localeCompare(formatFriendName(b));
       });
   }, [friends, inviteSearch]);
+
+  const sortedMembers = useMemo(() => {
+    if (!lobby) return [];
+    const localId = lobby.localMember.summonerId;
+    return [...lobby.members].sort((a, b) => {
+      if (a.isLeader !== b.isLeader) return a.isLeader ? -1 : 1;
+      if (a.summonerId === localId) return -1;
+      if (b.summonerId === localId) return 1;
+      return cleanLobbyMemberName(a).localeCompare(cleanLobbyMemberName(b));
+    });
+  }, [lobby]);
+
+  const queueReadiness = useMemo(
+    () => evaluateLobbyQueueReadiness(lobby, isSearching),
+    [lobby, isSearching]
+  );
 
   const handleCreateLobby = useCallback(
     async (queueId: number) => {
@@ -512,13 +753,13 @@ export function LobbyScreen(): React.JSX.Element {
       }
 
       if (pos === currentSecond) {
-        const swappedSecond: PositionPreference =
+        const nextSecond: PositionPreference =
           currentFirst !== "UNSELECTED" &&
           currentFirst !== pos &&
           currentFirst !== "FILL"
             ? currentFirst
-            : "FILL";
-        void setPositions(pos, swappedSecond);
+            : "UNSELECTED";
+        void setPositions(pos, nextSecond);
         return;
       }
 
@@ -534,11 +775,11 @@ export function LobbyScreen(): React.JSX.Element {
       const currentSecond = lobby.localMember.secondPositionPreference;
 
       if (pos === currentFirst && pos !== "FILL") {
-        const swappedFirst: PositionPreference =
+        const nextFirst: PositionPreference =
           currentSecond !== "UNSELECTED" && currentSecond !== pos
             ? currentSecond
-            : "FILL";
-        void setPositions(swappedFirst, pos);
+            : "UNSELECTED";
+        void setPositions(nextFirst, pos);
         return;
       }
 
@@ -559,8 +800,193 @@ export function LobbyScreen(): React.JSX.Element {
   const isPracticeOrCustom = Boolean(
     lobby?.gameConfig?.isCustom ||
       lobby?.gameConfig?.gameMode?.toUpperCase() === "PRACTICETOOL" ||
-      lobby?.gameConfig?.queueId === PRACTICE_TOOL_QUEUE_ID
+      lobby?.gameConfig?.queueId === PRACTICE_TOOL_QUEUE_ID ||
+      lobby?.gameConfig?.queueId === CUSTOM_GAME_QUEUE_ID
   );
+
+  const renderInviteFriendsSheet = () => (
+    <BottomSheet
+      visible={inviteSheetOpen}
+      onClose={() => setInviteSheetOpen(false)}
+      title="Invite Friends"
+      subtitle="Online friends available to join your lobby"
+      testID="invite-friends-sheet"
+    >
+      <View style={styles.inviteSearchBox}>
+        <Search size={16} color={HEXTECH.textMuted} />
+        <TextInput
+          value={inviteSearch}
+          onChangeText={setInviteSearch}
+          placeholder="Search online friends..."
+          placeholderTextColor={HEXTECH.textMuted}
+          style={styles.inviteSearchInput}
+          autoCapitalize="none"
+          autoCorrect={false}
+          testID="invite-friends-search"
+        />
+        {inviteSearch.length > 0 ? (
+          <Pressable
+            onPress={() => setInviteSearch("")}
+            style={styles.clearInputBtn}
+            accessibilityLabel="Clear search"
+          >
+            <X size={15} color={HEXTECH.textSecondary} />
+          </Pressable>
+        ) : null}
+      </View>
+
+      {onlineFriendsForInvite.length === 0 ? (
+        <View style={styles.emptyInviteBox}>
+          <Users size={26} color={HEXTECH.textMuted} />
+          <Text style={styles.emptyInviteText}>
+            No online friends found to invite.
+          </Text>
+        </View>
+      ) : (
+        <View style={styles.inviteFriendsList}>
+          {onlineFriendsForInvite.map((friend) => {
+            const alreadyInParty = partyMemberIds.has(friend.summonerId);
+            const existingInvite = invitationBySummonerId.get(friend.summonerId);
+            const isPending = existingInvite?.state === "Pending";
+
+            return (
+              <View
+                key={friend.id}
+                style={styles.inviteFriendRow}
+                testID={`invite-friend-row-${friend.summonerId}`}
+              >
+                <View style={styles.friendAvatarWrap}>
+                  <CdnImage
+                    source={service.getProfileIconUrl(friend.icon)}
+                    size={38}
+                    borderRadius={19}
+                    alt={formatFriendName(friend)}
+                  />
+                  <View
+                    style={[
+                      styles.presenceDot,
+                      {
+                        backgroundColor: getPresenceDotColor(friend.availability),
+                      },
+                    ]}
+                  />
+                </View>
+
+                <View style={styles.friendNameCol}>
+                  <Text style={styles.friendNameText} numberOfLines={1}>
+                    {formatFriendName(friend)}
+                  </Text>
+                  <Text style={styles.friendStatusText} numberOfLines={1}>
+                    {friend.lol?.gameStatus === "inGame"
+                      ? "In Game"
+                      : friend.availability === "away"
+                        ? "Away"
+                        : "Online"}
+                  </Text>
+                </View>
+
+                {alreadyInParty ? (
+                  <View style={styles.inPartyTag}>
+                    <Text style={styles.inPartyTagText}>In Party</Text>
+                  </View>
+                ) : isPending ? (
+                  <View style={styles.pendingTag}>
+                    <Text style={styles.pendingTagText}>Invited</Text>
+                  </View>
+                ) : (
+                  <Pressable
+                    onPress={() => void inviteToLobby(friend.summonerId)}
+                    style={({ pressed }: { pressed: boolean }) => [
+                      styles.sendInviteBtn,
+                      pressed && styles.pressed,
+                    ]}
+                    testID={`send-invite-${friend.summonerId}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Invite ${formatFriendName(friend)}`}
+                  >
+                    <UserPlus size={14} color={HEXTECH.bg} />
+                    <Text style={styles.sendInviteBtnText}>Invite</Text>
+                  </Pressable>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      )}
+    </BottomSheet>
+  );
+
+  // Dedicated Practice Tool & Custom Game Lobby Page
+  if (lobby !== null && isPracticeOrCustom) {
+    return (
+      <View style={styles.container} testID="lobby-screen">
+        <CustomGameLobbyView
+          lobby={lobby}
+          onOpenInviteSheet={() => setInviteSheetOpen(true)}
+        />
+        {renderInviteFriendsSheet()}
+      </View>
+    );
+  }
+
+  const cardGradientWeb: ViewStyle | undefined =
+    Platform.OS === "web"
+      ? ({
+          backgroundImage:
+            "linear-gradient(180deg, rgba(6, 15, 28, 0.16) 0%, rgba(7, 16, 30, 0.72) 56%, rgba(5, 12, 24, 0.96) 100%)",
+        } as unknown as ViewStyle)
+      : undefined;
+
+  const lobbyBannerGradientWeb: ViewStyle | undefined =
+    Platform.OS === "web"
+      ? ({
+          backgroundImage:
+            "linear-gradient(135deg, rgba(16, 62, 54, 0.88) 0%, rgba(11, 44, 48, 0.9) 55%, rgba(8, 28, 38, 0.95) 100%)",
+        } as unknown as ViewStyle)
+      : undefined;
+
+  const MODE_CARDS: ReadonlyArray<{
+    key: PlayModeKey;
+    assetKey: GameModeAssetKey;
+    title: string;
+    subtitle: string;
+    testID: string;
+  }> = [
+    {
+      key: "sr",
+      assetKey: "sr",
+      title: "Summoner's Rift",
+      subtitle: "Classic 5v5 League of Legends gameplay",
+      testID: "mode-card-sr",
+    },
+    {
+      key: "aram",
+      assetKey: "aram",
+      title: "ARAM",
+      subtitle: "All Mid — One lane, random champions",
+      testID: "mode-card-aram",
+    },
+    {
+      key: "other",
+      assetKey: "featured",
+      title: "Featured & AI",
+      subtitle: "Rotating modes & Co-op vs. AI battles",
+      testID: "mode-card-other",
+    },
+    {
+      key: "training",
+      assetKey: "training",
+      title: "Training & Custom",
+      subtitle: "Practice Tool sandbox & 5v5 Custom games",
+      testID: "mode-card-training",
+    },
+  ];
+
+  const openSpots = lobby
+    ? Math.max(0, (lobby.gameConfig.maxLobbySize || 5) - lobby.members.length)
+    : 0;
+  const maxSlots = lobby ? Math.min(5, Math.max(1, lobby.gameConfig.maxLobbySize || 5)) : 5;
+  const lobbyAssetKey: GameModeAssetKey = lobby ? getLobbyAssetKey(lobby) : "sr";
 
   return (
     <View style={styles.container} testID="lobby-screen">
@@ -572,18 +998,13 @@ export function LobbyScreen(): React.JSX.Element {
         ]}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Incoming Party Invitations Banner */}
+        {/* Incoming Party Invitations */}
         {pendingReceivedInvitations.length > 0 ? (
           <View style={styles.sectionBlock} testID="incoming-invitations-section">
             <View style={styles.sectionHeaderRow}>
               <View style={styles.sectionTitleGroup}>
-                <Sparkles size={16} color={COLORS.gold} />
-                <Text style={styles.sectionHeading}>INCOMING PARTY INVITATIONS</Text>
-              </View>
-              <View style={styles.goldCountBadge}>
-                <Text style={styles.goldCountText}>
-                  {pendingReceivedInvitations.length}
-                </Text>
+                <Sparkles size={15} color={HEXTECH.gold} />
+                <Text style={styles.sectionEyebrow}>INCOMING INVITATIONS</Text>
               </View>
             </View>
 
@@ -595,7 +1016,7 @@ export function LobbyScreen(): React.JSX.Element {
               return (
                 <View
                   key={inv.invitationId}
-                  style={styles.inviteCard}
+                  style={styles.inviteBannerCard}
                   testID={`received-invite-${inv.invitationId}`}
                 >
                   <View style={styles.inviteInfoCol}>
@@ -609,7 +1030,9 @@ export function LobbyScreen(): React.JSX.Element {
 
                   <View style={styles.inviteActionsRow}>
                     <Pressable
-                      onPress={() => void respondPartyInvite(inv.invitationId, true)}
+                      onPress={() =>
+                        void respondPartyInvite(inv.invitationId, true)
+                      }
                       disabled={inv.canAcceptInvitation === false}
                       style={({ pressed }: { pressed: boolean }) => [
                         styles.inviteAcceptBtn,
@@ -618,24 +1041,23 @@ export function LobbyScreen(): React.JSX.Element {
                       ]}
                       testID={`accept-invite-${inv.invitationId}`}
                       accessibilityRole="button"
-                      accessibilityLabel={`Accept party invite from ${formatInviterName(inv)}`}
                     >
-                      <Check size={16} color={COLORS.bgDeep} />
+                      <Check size={15} color={HEXTECH.bg} />
                       <Text style={styles.inviteAcceptBtnText}>Accept</Text>
                     </Pressable>
 
                     <Pressable
-                      onPress={() => void respondPartyInvite(inv.invitationId, false)}
+                      onPress={() =>
+                        void respondPartyInvite(inv.invitationId, false)
+                      }
                       style={({ pressed }: { pressed: boolean }) => [
                         styles.inviteDeclineBtn,
                         pressed && styles.pressed,
                       ]}
                       testID={`decline-invite-${inv.invitationId}`}
                       accessibilityRole="button"
-                      accessibilityLabel={`Decline party invite from ${formatInviterName(inv)}`}
                     >
-                      <X size={16} color={COLORS.crimson} />
-                      <Text style={styles.inviteDeclineBtnText}>Decline</Text>
+                      <X size={15} color={HEXTECH.crimson} />
                     </Pressable>
                   </View>
                 </View>
@@ -644,890 +1066,613 @@ export function LobbyScreen(): React.JSX.Element {
           </View>
         ) : null}
 
-        {/* NO LOBBY: Official League-Client 2-Step Play Flow */}
+        {/* NO LOBBY: Image 5 Style Game Modes 2x2 Visual Cards + Queue Options List */}
         {lobby === null ? (
           <View style={styles.sectionBlock} testID="queue-picker-section">
-            <View style={styles.heroHeader}>
-              <View style={styles.heroTitleRow}>
-                <Swords size={22} color={COLORS.gold} />
-                <Text style={styles.heroTitle}>PLAY</Text>
-              </View>
-              <Text style={styles.heroSubtitle}>
-                Choose a mode to create a lobby
-              </Text>
+            <Text style={styles.sectionEyebrow}>GAME MODES</Text>
+
+            <View style={styles.modeGrid}>
+              {MODE_CARDS.map((card) => {
+                const isSelected = selectedMode === card.key;
+                return (
+                  <Pressable
+                    key={card.key}
+                    testID={card.testID}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: isSelected }}
+                    onPress={() => setSelectedMode(card.key)}
+                    style={({ pressed }: { pressed: boolean }) => [
+                      styles.visualModeCard,
+                      isSelected && styles.visualModeCardActive,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <View style={styles.modeArtLayer} pointerEvents="none">
+                      <CdnImage
+                        source={service.getGameModeCardArtUrl(card.assetKey)}
+                        resizeMode="cover"
+                        style={styles.modeArtImg}
+                      />
+                      <View
+                        style={[styles.modeArtVignette, cardGradientWeb]}
+                      />
+                    </View>
+
+                    <View style={styles.modeCardTopRow}>
+                      <CdnImage
+                        source={service.getGameModeCrestUrl(
+                          card.assetKey,
+                          isSelected
+                        )}
+                        size={34}
+                        resizeMode="contain"
+                        alt={`${card.title} crest`}
+                      />
+                      {isSelected ? (
+                        <View style={styles.modeSelectedCheck}>
+                          <Check size={14} color={HEXTECH.bg} strokeWidth={3} />
+                        </View>
+                      ) : null}
+                    </View>
+
+                    <View style={styles.modeCardTextBottom}>
+                      <Text style={styles.visualModeTitle} numberOfLines={2}>
+                        {card.title}
+                      </Text>
+                      <Text style={styles.visualModeSub} numberOfLines={2}>
+                        {card.subtitle}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
             </View>
 
-            {/* Step 1 — Map / Mode Selector Strip */}
-            <View style={styles.modeStrip}>
-              <Pressable
-                onPress={() => setSelectedMode("sr")}
-                style={({ pressed }: { pressed: boolean }) => [
-                  styles.modeCard,
-                  selectedMode === "sr" && styles.modeCardActive,
-                  pressed && styles.pressed,
-                ]}
-                testID="mode-card-sr"
-                accessibilityRole="tab"
-                accessibilityState={{ selected: selectedMode === "sr" }}
-              >
-                <View
-                  style={[
-                    styles.modeIconWrap,
-                    selectedMode === "sr" && styles.modeIconWrapActive,
-                  ]}
-                >
-                  <Compass
-                    size={20}
-                    color={
-                      selectedMode === "sr" ? COLORS.goldBright : COLORS.textSecondary
-                    }
-                  />
-                </View>
-                <Text
-                  style={[
-                    styles.modeCardTitle,
-                    selectedMode === "sr" && styles.modeCardTitleActive,
-                  ]}
-                  numberOfLines={2}
-                >
-                  Summoner&apos;s Rift
-                </Text>
-                <Text style={styles.modeCardSub} numberOfLines={1}>
-                  5v5 Classic
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => setSelectedMode("aram")}
-                style={({ pressed }: { pressed: boolean }) => [
-                  styles.modeCard,
-                  selectedMode === "aram" && styles.modeCardActive,
-                  pressed && styles.pressed,
-                ]}
-                testID="mode-card-aram"
-                accessibilityRole="tab"
-                accessibilityState={{ selected: selectedMode === "aram" }}
-              >
-                <View
-                  style={[
-                    styles.modeIconWrap,
-                    selectedMode === "aram" && styles.modeIconWrapActive,
-                  ]}
-                >
-                  <Snowflake
-                    size={20}
-                    color={
-                      selectedMode === "aram" ? COLORS.cyan : COLORS.textSecondary
-                    }
-                  />
-                </View>
-                <Text
-                  style={[
-                    styles.modeCardTitle,
-                    selectedMode === "aram" && styles.modeCardTitleActive,
-                  ]}
-                  numberOfLines={2}
-                >
-                  ARAM
-                </Text>
-                <Text style={styles.modeCardSub} numberOfLines={1}>
-                  Howling Abyss
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => setSelectedMode("other")}
-                style={({ pressed }: { pressed: boolean }) => [
-                  styles.modeCard,
-                  selectedMode === "other" && styles.modeCardActive,
-                  pressed && styles.pressed,
-                ]}
-                testID="mode-card-other"
-                accessibilityRole="tab"
-                accessibilityState={{ selected: selectedMode === "other" }}
-              >
-                <View
-                  style={[
-                    styles.modeIconWrap,
-                    selectedMode === "other" && styles.modeIconWrapActive,
-                  ]}
-                >
-                  <Flame
-                    size={20}
-                    color={
-                      selectedMode === "other" ? COLORS.gold : COLORS.textSecondary
-                    }
-                  />
-                </View>
-                <Text
-                  style={[
-                    styles.modeCardTitle,
-                    selectedMode === "other" && styles.modeCardTitleActive,
-                  ]}
-                  numberOfLines={2}
-                >
-                  Featured &amp; AI
-                </Text>
-                <Text style={styles.modeCardSub} numberOfLines={1}>
-                  Arena, URF &amp; Co-op
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => setSelectedMode("training")}
-                style={({ pressed }: { pressed: boolean }) => [
-                  styles.modeCard,
-                  selectedMode === "training" && styles.modeCardActive,
-                  pressed && styles.pressed,
-                ]}
-                testID="mode-card-training"
-                accessibilityRole="tab"
-                accessibilityState={{ selected: selectedMode === "training" }}
-              >
-                <View
-                  style={[
-                    styles.modeIconWrap,
-                    selectedMode === "training" && styles.modeIconWrapActive,
-                  ]}
-                >
-                  <Target
-                    size={20}
-                    color={
-                      selectedMode === "training"
-                        ? COLORS.cyan
-                        : COLORS.textSecondary
-                    }
-                  />
-                </View>
-                <Text
-                  style={[
-                    styles.modeCardTitle,
-                    selectedMode === "training" && styles.modeCardTitleActive,
-                  ]}
-                  numberOfLines={2}
-                >
-                  Training
-                </Text>
-                <Text style={styles.modeCardSub} numberOfLines={1}>
-                  Practice Tool
-                </Text>
-              </Pressable>
-            </View>
-
-            {/* Step 2 — Queue List for Selected Mode */}
-            {!lcuConnected && availableQueues.length === 0 ? (
-              <View style={styles.offlineNoticePill}>
-                <Clock size={14} color={COLORS.gold} />
-                <Text style={styles.offlineNoticeText}>
-                  Open League on your PC to start a lobby
-                </Text>
-              </View>
-            ) : null}
+            <Text style={[styles.sectionEyebrow, { marginTop: 8 }]}>
+              QUEUE OPTIONS
+            </Text>
 
             {modeQueues.length === 0 ? (
-              <View style={styles.emptyCard} testID="queues-empty-state">
-                <Swords size={26} color={COLORS.textMuted} />
-                <Text style={styles.emptyTitle}>No Modes Available</Text>
-                <Text style={styles.emptyDesc}>
-                  Rotating and Co-op queues will appear here when League is running.
+              <View style={styles.emptyQueueCard}>
+                <Swords size={22} color={HEXTECH.textMuted} />
+                <Text style={styles.emptyQueueText}>
+                  No queues available in this category right now.
                 </Text>
               </View>
             ) : (
-              <View style={styles.queueList}>
-                {modeQueues.map((q) => {
-                  const isCreating = creatingQueueId === q.id;
-                  const isDisabled =
-                    q.disabledOffline ||
-                    (creatingQueueId !== null && !isCreating);
-
+              <View style={styles.queueOptionsList}>
+                {modeQueues.map((item) => {
+                  const isCreating = creatingQueueId === item.id;
+                  const disabled = item.disabledOffline || isCreating;
                   return (
-                    <View
-                      key={q.id}
-                      style={[
-                        styles.queueRowCard,
-                        q.isRanked && styles.queueRowCardRanked,
-                        q.disabledOffline && styles.queueRowCardOffline,
+                    <Pressable
+                      key={item.id}
+                      testID={`create-lobby-${item.id}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Play ${item.title}`}
+                      accessibilityState={{ disabled }}
+                      disabled={disabled}
+                      onPress={() => void handleCreateLobby(item.id)}
+                      style={({ pressed }: { pressed: boolean }) => [
+                        styles.queueOptionRow,
+                        disabled && styles.btnDisabled,
+                        pressed && !disabled && styles.queueOptionRowPressed,
                       ]}
-                      testID={`queue-card-${q.id}`}
                     >
-                      <View style={styles.queueRowInfo}>
-                        <View style={styles.queueTitleLine}>
-                          <Text style={styles.queueCardName} numberOfLines={1}>
-                            {q.title}
-                          </Text>
-                          {q.isRanked ? (
-                            <View style={styles.rankedBadge}>
-                              <Trophy size={11} color={COLORS.gold} />
-                              <Text style={styles.rankedBadgeText}>RANKED</Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        <Text style={styles.queueCardDesc} numberOfLines={2}>
-                          {q.teamSizeLabel} • {q.subtitle}
+                      <View style={styles.queueOptionIconBox}>
+                        {renderQueueOptionIcon(item.iconKind)}
+                      </View>
+                      <View style={styles.queueOptionTextCol}>
+                        <Text style={styles.queueOptionTitle} numberOfLines={1}>
+                          {isCreating ? `Opening ${item.title}...` : item.title}
+                        </Text>
+                        <Text style={styles.queueOptionSub} numberOfLines={2}>
+                          {item.subtitle}
                         </Text>
                       </View>
-
-                      <Pressable
-                        onPress={() => void handleCreateLobby(q.id)}
-                        disabled={isDisabled}
-                        style={({ pressed }: { pressed: boolean }) => [
-                          styles.playRowBtn,
-                          q.isRanked && styles.playRowBtnGold,
-                          isDisabled && styles.btnDisabled,
-                          pressed && !isDisabled && styles.pressed,
-                        ]}
-                        testID={`create-lobby-${q.id}`}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Play ${q.title}`}
-                      >
-                        <Play size={14} color={COLORS.bgDeep} />
-                        <Text style={styles.playRowBtnText}>
-                          {isCreating ? "..." : "Play"}
-                        </Text>
-                      </Pressable>
-                    </View>
+                      <ChevronRight size={18} color={HEXTECH.textSecondary} />
+                    </Pressable>
                   );
                 })}
               </View>
             )}
           </View>
         ) : (
-          /* IN A LOBBY */
+          /* ACTIVE MATCHMADE LOBBY: Image 4 Clean League Layout */
           <View style={styles.sectionBlock} testID="active-lobby-section">
-            {/* Lobby Header Card */}
-            <View style={styles.lobbyHeaderCard}>
-              <View style={styles.lobbyHeaderTop}>
-                <View style={styles.lobbyTitleCol}>
-                  <View style={styles.lobbyModeRow}>
-                    <Text style={styles.lobbyModeTag}>
-                      {formatGameModeLabel(lobby.gameConfig.gameMode).toUpperCase()}
+            {/* 1. Top Atmospheric Mode Banner */}
+            <View style={[styles.lobbyBanner, lobbyBannerGradientWeb]}>
+              <View style={styles.modeArtLayer} pointerEvents="none">
+                <CdnImage
+                  source={service.getGameModeCardArtUrl(lobbyAssetKey)}
+                  resizeMode="cover"
+                  style={styles.lobbyBannerArt}
+                />
+                <View style={styles.lobbyBannerOverlay} />
+              </View>
+
+              <View style={styles.lobbyBannerTopRow}>
+                <Text style={styles.lobbyBannerTitle} numberOfLines={1}>
+                  {getCleanQueueDisplayName(
+                    lobby.gameConfig.queueId,
+                    activeQueue,
+                    lobby.gameConfig.gameMode
+                  )}
+                </Text>
+
+                <View style={styles.lobbyBannerRightControls}>
+                  <Pressable
+                    onPress={() => void setAutoAccept(!settings.autoAccept)}
+                    style={({ pressed }: { pressed: boolean }) => [
+                      styles.autoAcceptChip,
+                      settings.autoAccept && styles.autoAcceptChipActive,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="auto-accept-quick-toggle"
+                    accessibilityRole="switch"
+                    accessibilityState={{ checked: settings.autoAccept }}
+                  >
+                    <Zap
+                      size={12}
+                      color={
+                        settings.autoAccept
+                          ? HEXTECH.cyan
+                          : HEXTECH.textSecondary
+                      }
+                    />
+                    <Text
+                      style={[
+                        styles.autoAcceptChipText,
+                        settings.autoAccept && { color: HEXTECH.cyan },
+                      ]}
+                    >
+                      Auto
                     </Text>
-                    {activeQueue?.isRanked ? (
-                      <View style={styles.rankedBadge}>
-                        <Trophy size={11} color={COLORS.gold} />
-                        <Text style={styles.rankedBadgeText}>RANKED</Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => void leaveLobby()}
+                    style={({ pressed }: { pressed: boolean }) => [
+                      styles.bannerCloseBtn,
+                      pressed && styles.pressed,
+                    ]}
+                    testID="leave-lobby-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel="Leave Lobby"
+                  >
+                    <X size={20} color={HEXTECH.goldLight} />
+                  </Pressable>
+                </View>
+              </View>
+
+              <View style={styles.lobbyBannerBottomRow}>
+                <CdnImage
+                  source={service.getGameModeCrestUrl(lobbyAssetKey, true)}
+                  size={46}
+                  resizeMode="contain"
+                  alt="Game mode crest"
+                />
+
+                <View style={styles.slotSilhouettesRow}>
+                  {Array.from({ length: maxSlots }, (_, idx) => {
+                    const filled = idx < lobby.members.length;
+                    return (
+                      <User
+                        key={`slot-${idx}`}
+                        size={20}
+                        color={filled ? "#FFFFFF" : "rgba(255, 255, 255, 0.34)"}
+                        fill={filled ? "#FFFFFF" : "rgba(255, 255, 255, 0.22)"}
+                      />
+                    );
+                  })}
+                </View>
+              </View>
+            </View>
+
+            {/* 2. Clean Party Member Cards (Leader First, No #TAG or IDs) */}
+            <View style={styles.partyList}>
+              {sortedMembers.map((member) => {
+                const isSelf = member.summonerId === lobby.localMember.summonerId;
+                const displayName = cleanLobbyMemberName(member);
+                const rankSubtitle = isSelf
+                  ? getLocalRankSubtitle(ranked, member.summonerLevel)
+                  : member.isLeader
+                    ? "PARTY LEADER"
+                    : "READY";
+                const firstPref = member.firstPositionPreference;
+                const secondPref = member.secondPositionPreference;
+
+                return (
+                  <View
+                    key={member.summonerId}
+                    testID={`party-member-${member.summonerId}`}
+                    style={[
+                      styles.playerCard,
+                      member.isLeader && styles.playerCardLeader,
+                    ]}
+                  >
+                    {member.isLeader ? (
+                      <View style={styles.leaderRibbon} testID="leader-ribbon">
+                        <Text style={styles.leaderRibbonText}>LEADER</Text>
+                      </View>
+                    ) : null}
+
+                    <View style={styles.playerAvatarCol}>
+                      <View style={styles.playerAvatarRing}>
+                        <CdnImage
+                          source={service.getProfileIconUrl(member.summonerIconId)}
+                          size={50}
+                          borderRadius={25}
+                          alt={displayName}
+                        />
+                      </View>
+                      <View style={styles.playerLevelPill}>
+                        <Text style={styles.playerLevelText}>
+                          {member.summonerLevel || 1}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.playerIdentityCol}>
+                      <Text style={styles.playerNameText} numberOfLines={1}>
+                        {displayName}
+                      </Text>
+                      <Text style={styles.playerRankText} numberOfLines={1}>
+                        {rankSubtitle}
+                      </Text>
+                    </View>
+
+                    {/* Role squares on right (tappable for self) */}
+                    {lobby.gameConfig.showPositionSelector ? (
+                      <View style={styles.playerRolesRow}>
+                        <Pressable
+                          disabled={!isSelf}
+                          onPress={() => isSelf && setRolePickerOpen(true)}
+                          style={[
+                            styles.roleSquarePrimary,
+                            (!firstPref || firstPref === "UNSELECTED") &&
+                              styles.roleSquareEmpty,
+                          ]}
+                          accessibilityLabel={`Primary lane: ${firstPref}`}
+                        >
+                          {firstPref && firstPref !== "UNSELECTED" ? (
+                            <CdnImage
+                              source={service.getPositionIconUrl(firstPref)}
+                              size={24}
+                              resizeMode="contain"
+                              alt={firstPref}
+                            />
+                          ) : (
+                            <Plus size={16} color={HEXTECH.gold} />
+                          )}
+                        </Pressable>
+
+                        <Pressable
+                          disabled={!isSelf}
+                          onPress={() => isSelf && setRolePickerOpen(true)}
+                          style={[
+                            styles.roleSquareSecondary,
+                            (!secondPref || secondPref === "UNSELECTED") &&
+                              styles.roleSquareEmpty,
+                          ]}
+                          accessibilityLabel={`Secondary lane: ${secondPref}`}
+                        >
+                          {secondPref && secondPref !== "UNSELECTED" ? (
+                            <CdnImage
+                              source={service.getPositionIconUrl(secondPref)}
+                              size={22}
+                              resizeMode="contain"
+                              alt={secondPref}
+                            />
+                          ) : (
+                            <Plus size={15} color={HEXTECH.textSecondary} />
+                          )}
+                        </Pressable>
+                      </View>
+                    ) : null}
+
+                    {/* Leader Kick / Promote controls for teammates */}
+                    {localIsLeader && !isSelf ? (
+                      <View style={styles.teammateActionsCol}>
+                        <Pressable
+                          onPress={() =>
+                            void promoteLobbyMember(member.summonerId)
+                          }
+                          style={({ pressed }: { pressed: boolean }) => [
+                            styles.miniActionBtn,
+                            pressed && styles.pressed,
+                          ]}
+                          testID={`promote-member-${member.summonerId}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Promote ${displayName}`}
+                        >
+                          <Crown size={14} color={HEXTECH.gold} />
+                        </Pressable>
+                        <Pressable
+                          onPress={() => void kickLobbyMember(member.summonerId)}
+                          style={({ pressed }: { pressed: boolean }) => [
+                            styles.miniActionBtnDanger,
+                            pressed && styles.pressed,
+                          ]}
+                          testID={`kick-member-${member.summonerId}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Kick ${displayName}`}
+                        >
+                          <UserMinus size={14} color={HEXTECH.crimson} />
+                        </Pressable>
                       </View>
                     ) : null}
                   </View>
-                  <Text style={styles.lobbyQueueTitle} numberOfLines={2}>
-                    {resolveQueueName(
-                      lobby.gameConfig.queueId,
-                      lobby.gameConfig.gameMode
-                    )}
-                  </Text>
-                  <View style={styles.partySizeRow}>
-                    <Users size={14} color={COLORS.cyan} />
-                    <Text style={styles.partySizeText}>
-                      Party {lobby.members.length}/{lobby.gameConfig.maxLobbySize}
-                    </Text>
-                  </View>
-                </View>
+                );
+              })}
 
-                <Pressable
-                  onPress={() => void leaveLobby()}
-                  style={({ pressed }: { pressed: boolean }) => [
-                    styles.leaveLobbyBtn,
-                    pressed && styles.pressed,
-                  ]}
-                  testID="leave-lobby-btn"
-                  accessibilityRole="button"
-                  accessibilityLabel="Leave lobby and change mode"
-                >
-                  <LogOut size={15} color={COLORS.crimson} />
-                  <Text style={styles.leaveLobbyBtnText}>Leave</Text>
-                </Pressable>
-              </View>
-
-              {lobby.restrictions && lobby.restrictions.length > 0 ? (
-                <View style={styles.restrictionBanner} testID="lobby-restrictions">
-                  <AlertTriangle size={15} color={COLORS.amber} />
-                  <Text style={styles.restrictionText}>
-                    {lobby.restrictions.map((r) => r.restrictionCode).join(" · ")}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-
-            {/* Primary & Secondary Lane Selector */}
-            {lobby.gameConfig.showPositionSelector ? (
-              <View style={styles.panelCard} testID="position-selector-section">
-                <View style={styles.panelHeaderRow}>
-                  <Shield size={16} color={COLORS.gold} />
-                  <Text style={styles.panelTitle}>LANE PREFERENCES</Text>
-                </View>
-
-                <Text style={styles.roleGroupLabel}>PRIMARY ROLE</Text>
-                <View style={styles.rolePillGrid}>
-                  {SELECTABLE_POSITIONS.map(({ key, label }) => {
-                    const isSelected =
-                      lobby.localMember.firstPositionPreference === key;
-                    return (
-                      <Pressable
-                        key={`primary-${key}`}
-                        onPress={() => handleSelectPrimaryPosition(key)}
-                        style={({ pressed }: { pressed: boolean }) => [
-                          styles.rolePill,
-                          isSelected && styles.rolePillPrimaryActive,
-                          pressed && styles.pressed,
-                        ]}
-                        testID={`primary-pos-${key}`}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: isSelected }}
-                        accessibilityLabel={`Primary position ${label}`}
-                      >
-                        <CdnImage
-                          source={service.getPositionIconUrl(key)}
-                          size={20}
-                          alt={label}
-                        />
-                        <Text
-                          style={[
-                            styles.rolePillText,
-                            isSelected && styles.rolePillTextPrimaryActive,
-                          ]}
-                        >
-                          {label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-
-                <View style={styles.roleDivider} />
-
-                <View style={styles.secondaryLabelRow}>
-                  <Text style={styles.roleGroupLabel}>SECONDARY ROLE</Text>
-                  {lobby.localMember.firstPositionPreference === "FILL" ? (
-                    <Text style={styles.fillHintText}>Fill covers any open lane</Text>
-                  ) : null}
-                </View>
-                <View style={styles.rolePillGrid}>
-                  {SELECTABLE_POSITIONS.map(({ key, label }) => {
-                    const isSelected =
-                      lobby.localMember.secondPositionPreference === key;
-                    const isSameAsPrimary =
-                      lobby.localMember.firstPositionPreference === key &&
-                      key !== "FILL";
-                    return (
-                      <Pressable
-                        key={`secondary-${key}`}
-                        onPress={() => handleSelectSecondaryPosition(key)}
-                        style={({ pressed }: { pressed: boolean }) => [
-                          styles.rolePill,
-                          isSelected && styles.rolePillSecondaryActive,
-                          isSameAsPrimary && styles.rolePillMuted,
-                          pressed && styles.pressed,
-                        ]}
-                        testID={`secondary-pos-${key}`}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: isSelected }}
-                        accessibilityLabel={`Secondary position ${label}`}
-                      >
-                        <CdnImage
-                          source={service.getPositionIconUrl(key)}
-                          size={20}
-                          alt={label}
-                        />
-                        <Text
-                          style={[
-                            styles.rolePillText,
-                            isSelected && styles.rolePillTextSecondaryActive,
-                          ]}
-                        >
-                          {label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            ) : null}
-
-            {/* Party Roster List */}
-            <View style={styles.panelCard} testID="party-roster-section">
-              <View style={styles.rosterHeaderRow}>
-                <View style={styles.panelHeaderRow}>
-                  <Users size={16} color={COLORS.cyan} />
-                  <Text style={styles.panelTitle}>
-                    PARTY ({lobby.members.length}/{lobby.gameConfig.maxLobbySize})
-                  </Text>
-                </View>
-
+              {/* 3. Clean "Invite Friend" Row (Image 4 Style) */}
+              {openSpots > 0 ? (
                 <Pressable
                   onPress={() => setInviteSheetOpen(true)}
-                  style={({ pressed }: { pressed: boolean }) => [
-                    styles.inviteFriendsBtn,
-                    pressed && styles.pressed,
-                  ]}
                   testID="open-invite-friends-btn"
                   accessibilityRole="button"
-                  accessibilityLabel="Invite friends to lobby"
+                  accessibilityLabel="Invite Friend"
+                  style={({ pressed }: { pressed: boolean }) => [
+                    styles.inviteFriendCard,
+                    pressed && styles.pressed,
+                  ]}
                 >
-                  <UserPlus size={15} color={COLORS.bgDeep} />
-                  <Text style={styles.inviteFriendsBtnText}>Invite</Text>
-                </Pressable>
-              </View>
-
-              <View style={styles.memberList}>
-                {lobby.members.map((member) => {
-                  const isLocal =
-                    member.summonerId === lobby.localMember.summonerId ||
-                    (Boolean(summoner?.puuid) && member.puuid === summoner?.puuid);
-                  const canManage = localIsLeader && !isLocal;
-
-                  return (
-                    <View
-                      key={`${member.summonerId}-${member.puuid}`}
-                      style={[
-                        styles.memberRow,
-                        isLocal && styles.memberRowLocal,
-                      ]}
-                      testID={`lobby-member-${member.summonerId}`}
-                    >
-                      <View style={styles.memberAvatarWrap}>
-                        <CdnImage
-                          source={service.getProfileIconUrl(member.summonerIconId)}
-                          size={44}
-                          borderRadius={22}
-                          alt={formatMemberName(member)}
-                        />
-                        <View
-                          style={[
-                            styles.readyBadgeDot,
-                            {
-                              backgroundColor: member.ready
-                                ? COLORS.emerald
-                                : COLORS.amber,
-                            },
-                          ]}
-                        />
-                      </View>
-
-                      <View style={styles.memberInfoCol}>
-                        <View style={styles.memberNameLine}>
-                          <Text style={styles.memberName} numberOfLines={1}>
-                            {formatMemberName(member)}
-                          </Text>
-                          {isLocal ? (
-                            <View style={styles.youBadge}>
-                              <Text style={styles.youBadgeText}>YOU</Text>
-                            </View>
-                          ) : null}
-                          {member.isLeader ? (
-                            <View
-                              style={styles.leaderBadge}
-                              testID={`leader-badge-${member.summonerId}`}
-                            >
-                              <Crown size={12} color={COLORS.gold} />
-                              <Text style={styles.leaderBadgeText}>Leader</Text>
-                            </View>
-                          ) : null}
-                        </View>
-
-                        <View style={styles.memberMetaLine}>
-                          <View style={styles.readyStatusInline}>
-                            {member.ready ? (
-                              <CheckCircle2 size={12} color={COLORS.emerald} />
-                            ) : (
-                              <Clock size={12} color={COLORS.amber} />
-                            )}
-                            <Text
-                              style={[
-                                styles.readyStatusText,
-                                {
-                                  color: member.ready
-                                    ? COLORS.emerald
-                                    : COLORS.amber,
-                                },
-                              ]}
-                            >
-                              {member.ready ? "Ready" : "Not Ready"}
-                            </Text>
-                          </View>
-
-                          {lobby.gameConfig.showPositionSelector &&
-                          member.firstPositionPreference !== "UNSELECTED" ? (
-                            <View style={styles.memberLanesInline}>
-                              <CdnImage
-                                source={service.getPositionIconUrl(
-                                  member.firstPositionPreference
-                                )}
-                                size={16}
-                                alt={member.firstPositionPreference}
-                              />
-                              {member.secondPositionPreference !== "UNSELECTED" &&
-                              member.firstPositionPreference !== "FILL" ? (
-                                <>
-                                  <Text style={styles.laneSep}>/</Text>
-                                  <CdnImage
-                                    source={service.getPositionIconUrl(
-                                      member.secondPositionPreference
-                                    )}
-                                    size={16}
-                                    alt={member.secondPositionPreference}
-                                  />
-                                </>
-                              ) : null}
-                            </View>
-                          ) : null}
-                        </View>
-                      </View>
-
-                      {canManage ? (
-                        <View style={styles.memberActionsRow}>
-                          <Pressable
-                            onPress={() => void promoteLobbyMember(member.summonerId)}
-                            style={({ pressed }: { pressed: boolean }) => [
-                              styles.memberPromoteBtn,
-                              pressed && styles.pressed,
-                            ]}
-                            testID={`promote-member-${member.summonerId}`}
-                            accessibilityRole="button"
-                            accessibilityLabel={`Promote ${formatMemberName(member)} to party leader`}
-                          >
-                            <Crown size={14} color={COLORS.gold} />
-                            <Text style={styles.memberPromoteText}>Promote</Text>
-                          </Pressable>
-
-                          <Pressable
-                            onPress={() => void kickLobbyMember(member.summonerId)}
-                            style={({ pressed }: { pressed: boolean }) => [
-                              styles.memberKickBtn,
-                              pressed && styles.pressed,
-                            ]}
-                            testID={`kick-member-${member.summonerId}`}
-                            accessibilityRole="button"
-                            accessibilityLabel={`Kick ${formatMemberName(member)} from lobby`}
-                          >
-                            <UserMinus size={14} color={COLORS.crimson} />
-                            <Text style={styles.memberKickText}>Kick</Text>
-                          </Pressable>
-                        </View>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </View>
-
-              {/* Outgoing Lobby Invitations Preview */}
-              {lobby.invitations.length > 0 ? (
-                <View
-                  style={styles.outgoingInvitesBox}
-                  testID="lobby-outgoing-invitations"
-                >
-                  <Text style={styles.outgoingInvitesLabel}>SENT INVITATIONS</Text>
-                  <View style={styles.outgoingInviteChips}>
-                    {lobby.invitations.map((inv) => {
-                      const matchedFriend = friends.find(
-                        (f) => f.summonerId === inv.toSummonerId
-                      );
-                      const label =
-                        inv.toSummonerName ||
-                        (matchedFriend
-                          ? formatFriendRiotId(matchedFriend)
-                          : `Player #${inv.toSummonerId}`);
-                      const isPending = inv.state === "Pending";
-                      const isDeclined =
-                        inv.state === "Declined" || inv.state === "Kicked";
-                      return (
-                        <View
-                          key={inv.invitationId || String(inv.toSummonerId)}
-                          style={styles.outgoingInviteChip}
-                        >
-                          <Text style={styles.outgoingInviteName} numberOfLines={1}>
-                            {label}
-                          </Text>
-                          <Text
-                            style={[
-                              styles.outgoingInviteState,
-                              isPending && { color: COLORS.gold },
-                              inv.state === "Accepted" && { color: COLORS.emerald },
-                              isDeclined && { color: COLORS.crimson },
-                            ]}
-                          >
-                            {inv.state}
-                          </Text>
-                        </View>
-                      );
-                    })}
+                  <View style={styles.inviteCircleIcon}>
+                    <UserPlus size={20} color={HEXTECH.gold} />
                   </View>
-                </View>
+                  <View style={styles.inviteFriendTextCol}>
+                    <Text style={styles.inviteFriendTitle}>Invite Friend</Text>
+                    <Text style={styles.inviteFriendSub}>
+                      {openSpots} open {openSpots === 1 ? "spot" : "spots"}
+                    </Text>
+                  </View>
+                  <ChevronRight size={18} color={HEXTECH.textSecondary} />
+                </Pressable>
               ) : null}
             </View>
           </View>
         )}
       </ScrollView>
 
-      {/* Matchmaking Queue Control Bar (Thumb-Zone Bottom Dock when in Lobby) */}
+      {/* 4. Floating Bottom Matchmaking Dock (Image 4 Style) */}
       {lobby !== null ? (
-        <View style={styles.bottomDock} testID="matchmaking-dock">
-          <View style={styles.dockTopRow}>
-            <Pressable
-              onPress={() => void setAutoAccept(!settings.autoAccept)}
-              style={({ pressed }: { pressed: boolean }) => [
-                styles.autoAcceptPill,
-                settings.autoAccept && styles.autoAcceptPillActive,
-                pressed && styles.pressed,
-              ]}
-              testID="lobby-auto-accept-toggle"
-              accessibilityRole="switch"
-              accessibilityState={{ checked: settings.autoAccept }}
-              accessibilityLabel="Toggle Auto-Accept match ready check"
-            >
-              <Zap
-                size={15}
-                color={settings.autoAccept ? COLORS.cyan : COLORS.textMuted}
-              />
-              <Text
-                style={[
-                  styles.autoAcceptText,
-                  settings.autoAccept && styles.autoAcceptTextActive,
-                ]}
-              >
-                Auto-Accept: {settings.autoAccept ? "ON" : "OFF"}
-              </Text>
-            </Pressable>
-
+        <View style={styles.dockWrap} testID="matchmaking-dock">
+          <View style={styles.dockPill}>
             {isSearching ? (
-              <View style={styles.timerReadout} testID="queue-elapsed-timer">
-                <Clock size={14} color={COLORS.cyan} />
-                <Text style={styles.timerElapsedText}>
-                  {formatTimer(elapsedSeconds)}
-                </Text>
-                {searchState?.estimatedQueueTime &&
-                searchState.estimatedQueueTime > 0 ? (
-                  <Text style={styles.timerEstText}>
-                    / Est. {formatTimer(searchState.estimatedQueueTime)}
+              <View style={styles.searchingDockRow}>
+                <View style={styles.searchingTimerCol}>
+                  <Text style={styles.searchingLabel}>FINDING MATCH</Text>
+                  <Text style={styles.searchingTimerText}>
+                    {formatTimer(elapsedSeconds)}
+                    {searchState?.estimatedQueueTime
+                      ? `  ·  Est. ${formatTimer(searchState.estimatedQueueTime)}`
+                      : ""}
                   </Text>
-                ) : null}
+                </View>
+
+                <Pressable
+                  onPress={() => void stopSearch()}
+                  style={({ pressed }: { pressed: boolean }) => [
+                    styles.cancelQueueBtn,
+                    pressed && styles.pressed,
+                  ]}
+                  testID="cancel-queue-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel Queue"
+                >
+                  <X size={18} color="#FFFFFF" />
+                  <Text style={styles.cancelQueueText}>CANCEL</Text>
+                </Pressable>
               </View>
             ) : (
-              <Text style={styles.dockStatusHint}>
-                {lobby.canStartActivity ? "Ready to Queue" : "Waiting on Party"}
-              </Text>
+              <>
+                <View style={styles.dockActionRow}>
+                  {lobby.gameConfig.showPositionSelector ? (
+                    <>
+                      <Pressable
+                        testID="dock-primary-role-btn"
+                        accessibilityRole="button"
+                        accessibilityLabel="Choose primary lane"
+                        onPress={() => setRolePickerOpen(true)}
+                        style={({ pressed }: { pressed: boolean }) => [
+                          styles.dockRolePrimary,
+                          (!lobby.localMember.firstPositionPreference ||
+                            lobby.localMember.firstPositionPreference ===
+                              "UNSELECTED") &&
+                            styles.dockRoleUnselected,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        {lobby.localMember.firstPositionPreference &&
+                        lobby.localMember.firstPositionPreference !==
+                          "UNSELECTED" ? (
+                          <CdnImage
+                            source={service.getPositionIconUrl(
+                              lobby.localMember.firstPositionPreference
+                            )}
+                            size={26}
+                            resizeMode="contain"
+                            alt={lobby.localMember.firstPositionPreference}
+                          />
+                        ) : (
+                          <Plus size={18} color={HEXTECH.gold} />
+                        )}
+                      </Pressable>
+
+                      <Pressable
+                        testID="dock-secondary-role-btn"
+                        accessibilityRole="button"
+                        accessibilityLabel="Choose secondary lane"
+                        onPress={() => setRolePickerOpen(true)}
+                        style={({ pressed }: { pressed: boolean }) => [
+                          styles.dockRoleSecondary,
+                          (!lobby.localMember.secondPositionPreference ||
+                            lobby.localMember.secondPositionPreference ===
+                              "UNSELECTED") &&
+                            styles.dockRoleUnselected,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        {lobby.localMember.secondPositionPreference &&
+                        lobby.localMember.secondPositionPreference !==
+                          "UNSELECTED" ? (
+                          <CdnImage
+                            source={service.getPositionIconUrl(
+                              lobby.localMember.secondPositionPreference
+                            )}
+                            size={24}
+                            resizeMode="contain"
+                            alt={lobby.localMember.secondPositionPreference}
+                          />
+                        ) : (
+                          <Plus size={16} color={HEXTECH.textSecondary} />
+                        )}
+                      </Pressable>
+                    </>
+                  ) : null}
+
+                  <Pressable
+                    onPress={() => void startSearch()}
+                    disabled={!queueReadiness.canQueue}
+                    accessibilityState={{ disabled: !queueReadiness.canQueue }}
+                    style={({ pressed }: { pressed: boolean }) => [
+                      styles.findMatchBtn,
+                      !queueReadiness.canQueue && styles.findMatchBtnDisabled,
+                      pressed && queueReadiness.canQueue && styles.pressed,
+                    ]}
+                    testID="find-match-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel="Find Match"
+                  >
+                    <Text style={styles.findMatchText}>FIND MATCH</Text>
+                  </Pressable>
+                </View>
+
+                {queueReadiness.guidanceNote ? (
+                  <Text
+                    testID="find-match-restriction-note"
+                    style={styles.dockGuidanceNote}
+                  >
+                    {queueReadiness.guidanceNote}
+                  </Text>
+                ) : null}
+              </>
             )}
           </View>
-
-          {searchState?.errors && searchState.errors.length > 0 ? (
-            <View style={styles.queueErrorRow}>
-              <AlertTriangle size={14} color={COLORS.crimson} />
-              <Text style={styles.queueErrorText} numberOfLines={2}>
-                {searchState.errors
-                  .map((e) =>
-                    e.penaltyTimeRemaining > 0
-                      ? `${e.message || e.errorType} (${formatTimer(e.penaltyTimeRemaining)})`
-                      : e.message || e.errorType
-                  )
-                  .join(" · ")}
-              </Text>
-            </View>
-          ) : null}
-
-          {isSearching ? (
-            <Pressable
-              onPress={() => void stopSearch()}
-              style={({ pressed }: { pressed: boolean }) => [
-                styles.cancelQueueBtn,
-                pressed && styles.pressed,
-              ]}
-              testID="cancel-queue-btn"
-              accessibilityRole="button"
-              accessibilityLabel="Cancel Matchmaking Queue"
-            >
-              <X size={20} color={COLORS.textPrimary} />
-              <Text style={styles.cancelQueueBtnText}>CANCEL QUEUE</Text>
-            </Pressable>
-          ) : (
-            <Pressable
-              onPress={() => void startSearch()}
-              disabled={!lobby.canStartActivity}
-              style={({ pressed }: { pressed: boolean }) => [
-                styles.findMatchBtn,
-                !lobby.canStartActivity && styles.findMatchBtnDisabled,
-                pressed && lobby.canStartActivity && styles.pressed,
-              ]}
-              testID="find-match-btn"
-              accessibilityRole="button"
-              accessibilityLabel={
-                isPracticeOrCustom ? "Start Practice Tool" : "Find Match"
-              }
-              accessibilityState={{ disabled: !lobby.canStartActivity }}
-            >
-              <Swords
-                size={20}
-                color={lobby.canStartActivity ? COLORS.bgDeep : COLORS.textMuted}
-              />
-              <Text
-                style={[
-                  styles.findMatchBtnText,
-                  !lobby.canStartActivity && styles.findMatchBtnTextDisabled,
-                ]}
-              >
-                {isPracticeOrCustom ? "START PRACTICE" : "FIND MATCH"}
-              </Text>
-            </Pressable>
-          )}
         </View>
       ) : null}
 
-      {/* Invite Friends BottomSheet */}
-      <BottomSheet
-        visible={inviteSheetOpen && lobby !== null}
-        onClose={() => setInviteSheetOpen(false)}
-        title="Invite Friends"
-        subtitle={
-          lobby
-            ? `Party ${lobby.members.length}/${lobby.gameConfig.maxLobbySize} · ${resolveQueueName(
-                lobby.gameConfig.queueId,
-                lobby.gameConfig.gameMode
-              )}`
-            : undefined
-        }
-        maxHeightRatio={0.82}
-        testID="invite-friends-sheet"
-      >
-        <View style={styles.sheetSearchRow}>
-          <Search size={16} color={COLORS.textMuted} />
-          <TextInput
-            value={inviteSearch}
-            onChangeText={setInviteSearch}
-            placeholder="Search online friends..."
-            placeholderTextColor={COLORS.textMuted}
-            style={styles.sheetSearchInput}
-            autoCapitalize="none"
-            autoCorrect={false}
-            testID="invite-friends-search"
-          />
-          {inviteSearch.length > 0 ? (
-            <Pressable
-              onPress={() => setInviteSearch("")}
-              style={styles.clearSearchBtn}
-              accessibilityLabel="Clear search"
-            >
-              <X size={15} color={COLORS.textSecondary} />
-            </Pressable>
-          ) : null}
-        </View>
-
-        {onlineFriendsForInvite.length === 0 ? (
-          <View style={styles.sheetEmptyBox}>
-            <Users size={24} color={COLORS.textMuted} />
-            <Text style={styles.sheetEmptyText}>
-              {inviteSearch.trim().length > 0
-                ? "No online friends match your search."
-                : "No friends are currently online."}
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.sheetFriendList}>
-            {onlineFriendsForInvite.map((friend) => {
-              const inParty = partyMemberIds.has(friend.summonerId);
-              const existingInvite = invitationBySummonerId.get(friend.summonerId);
-              const isPending = existingInvite?.state === "Pending";
-
-              return (
-                <View
-                  key={friend.id}
-                  style={styles.sheetFriendRow}
-                  testID={`invite-sheet-friend-${friend.summonerId}`}
-                >
-                  <View style={styles.sheetAvatarWrap}>
-                    <CdnImage
-                      source={service.getProfileIconUrl(friend.icon)}
-                      size={40}
-                      borderRadius={20}
-                      alt={formatFriendRiotId(friend)}
-                    />
-                    <View
-                      style={[
-                        styles.presenceDot,
-                        { backgroundColor: getPresenceDotColor(friend.availability) },
-                      ]}
-                    />
-                  </View>
-
-                  <View style={styles.sheetFriendInfo}>
-                    <Text style={styles.sheetFriendName} numberOfLines={1}>
-                      {formatFriendRiotId(friend)}
-                    </Text>
-                    <Text style={styles.sheetFriendStatus} numberOfLines={1}>
-                      {friend.lol.gameStatus === "inGame"
-                        ? "In Game"
-                        : friend.lol.gameStatus === "champSelect"
-                          ? "Champ Select"
-                          : friend.availability === "away"
-                            ? "Away"
-                            : "Online"}
-                    </Text>
-                  </View>
-
-                  {inParty ? (
-                    <View style={styles.statusPillEmerald}>
-                      <Text style={styles.statusPillEmeraldText}>In Party</Text>
-                    </View>
-                  ) : isPending ? (
-                    <View style={styles.statusPillGold}>
-                      <Text style={styles.statusPillGoldText}>Pending</Text>
-                    </View>
-                  ) : (
-                    <Pressable
-                      onPress={() => void inviteToLobby(friend.summonerId)}
-                      style={({ pressed }: { pressed: boolean }) => [
-                        styles.sheetInviteBtn,
-                        pressed && styles.pressed,
-                      ]}
-                      testID={`invite-friend-${friend.summonerId}`}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Invite ${formatFriendRiotId(friend)}`}
-                    >
-                      <UserPlus size={14} color={COLORS.bgDeep} />
-                      <Text style={styles.sheetInviteBtnText}>
-                        {existingInvite?.state === "Declined" ? "Re-invite" : "Invite"}
-                      </Text>
-                    </Pressable>
-                  )}
-                </View>
-              );
-            })}
-          </View>
-        )}
-
-        {lobby && lobby.invitations.length > 0 ? (
-          <View style={styles.sheetInvitesSummary}>
-            <Text style={styles.sheetSubHeading}>LOBBY INVITATION STATUSES</Text>
-            {lobby.invitations.map((inv) => {
-              const matched = friends.find((f) => f.summonerId === inv.toSummonerId);
-              const name =
-                inv.toSummonerName ||
-                (matched
-                  ? formatFriendRiotId(matched)
-                  : `Summoner #${inv.toSummonerId}`);
-              return (
-                <View
-                  key={`sheet-inv-${inv.invitationId || inv.toSummonerId}`}
-                  style={styles.sheetInviteStatusRow}
-                >
-                  <Text style={styles.sheetInviteStatusName} numberOfLines={1}>
-                    {name}
-                  </Text>
-                  <Text
-                    style={[
-                      styles.sheetInviteStatusBadge,
-                      inv.state === "Pending" && { color: COLORS.gold },
-                      inv.state === "Accepted" && { color: COLORS.emerald },
-                      (inv.state === "Declined" || inv.state === "Kicked") && {
-                        color: COLORS.crimson,
-                      },
+      {/* Role Picker Bottom Sheet */}
+      {lobby !== null && lobby.gameConfig.showPositionSelector ? (
+        <BottomSheet
+          visible={rolePickerOpen}
+          onClose={() => setRolePickerOpen(false)}
+          title="Select Lanes"
+          subtitle="Pick your primary and secondary positions"
+          testID="position-selector-section"
+        >
+          <View style={styles.roleSheetBody}>
+            <Text style={styles.roleSheetLabel}>PRIMARY LANE</Text>
+            <View style={styles.roleGrid}>
+              {SELECTABLE_POSITIONS.map((pos) => {
+                const selected =
+                  lobby.localMember.firstPositionPreference === pos.key;
+                return (
+                  <Pressable
+                    key={`primary-${pos.key}`}
+                    testID={`primary-pos-${pos.key}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    onPress={() => handleSelectPrimaryPosition(pos.key)}
+                    style={({ pressed }: { pressed: boolean }) => [
+                      styles.roleOptionBtn,
+                      selected && styles.roleOptionBtnPrimarySelected,
+                      pressed && styles.pressed,
                     ]}
                   >
-                    {inv.state}
-                  </Text>
+                    <CdnImage
+                      source={service.getPositionIconUrl(pos.key)}
+                      size={22}
+                      resizeMode="contain"
+                      alt={pos.label}
+                    />
+                    <Text
+                      style={[
+                        styles.roleOptionText,
+                        selected && styles.roleOptionTextSelected,
+                      ]}
+                    >
+                      {pos.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {lobby.localMember.firstPositionPreference !== "FILL" ? (
+              <>
+                <Text style={[styles.roleSheetLabel, { marginTop: 8 }]}>
+                  SECONDARY LANE
+                </Text>
+                <View style={styles.roleGrid}>
+                  {SELECTABLE_POSITIONS.map((pos) => {
+                    const selected =
+                      lobby.localMember.secondPositionPreference === pos.key;
+                    const matchesPrimary =
+                      pos.key !== "FILL" &&
+                      pos.key === lobby.localMember.firstPositionPreference;
+                    return (
+                      <Pressable
+                        key={`secondary-${pos.key}`}
+                        testID={`secondary-pos-${pos.key}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected }}
+                        onPress={() => handleSelectSecondaryPosition(pos.key)}
+                        style={({ pressed }: { pressed: boolean }) => [
+                          styles.roleOptionBtn,
+                          selected && styles.roleOptionBtnSecondarySelected,
+                          matchesPrimary && styles.roleOptionBtnDimmed,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <CdnImage
+                          source={service.getPositionIconUrl(pos.key)}
+                          size={22}
+                          resizeMode="contain"
+                          alt={pos.label}
+                        />
+                        <Text
+                          style={[
+                            styles.roleOptionText,
+                            selected && styles.roleOptionTextSelected,
+                          ]}
+                        >
+                          {pos.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 </View>
-              );
-            })}
+              </>
+            ) : null}
+
+            <Pressable
+              testID="role-picker-done-btn"
+              accessibilityRole="button"
+              onPress={() => setRolePickerOpen(false)}
+              style={({ pressed }: { pressed: boolean }) => [
+                styles.roleDoneBtn,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.roleDoneBtnText}>DONE</Text>
+            </Pressable>
           </View>
-        ) : null}
-      </BottomSheet>
+        </BottomSheet>
+      ) : null}
+
+      {renderInviteFriendsSheet()}
     </View>
   );
 }
@@ -1541,19 +1686,25 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    paddingHorizontal: 16,
-    paddingTop: 16,
+    paddingHorizontal: 14,
+    paddingTop: 14,
     paddingBottom: 32,
-    gap: 16,
+    gap: 14,
     maxWidth: 680,
     width: "100%",
     alignSelf: "center",
   },
   scrollContentWithDock: {
-    paddingBottom: 24,
+    paddingBottom: 128,
+  },
+  pressed: {
+    opacity: 0.82,
+  },
+  btnDisabled: {
+    opacity: 0.45,
   },
   sectionBlock: {
-    gap: 14,
+    gap: 12,
   },
   sectionHeaderRow: {
     flexDirection: "row",
@@ -1563,910 +1714,740 @@ const styles = StyleSheet.create({
   sectionTitleGroup: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 7,
   },
-  sectionHeading: {
-    color: COLORS.gold,
+  sectionEyebrow: {
+    color: HEXTECH.textSecondary,
     fontSize: 12,
-    fontWeight: "800",
-    letterSpacing: 1.2,
+    fontWeight: "700",
+    letterSpacing: 1.8,
   },
-  goldCountBadge: {
-    minWidth: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: COLORS.goldSoft,
-    borderWidth: 1,
-    borderColor: COLORS.gold,
+
+  // Incoming Invitations
+  inviteBannerCard: {
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 6,
-  },
-  goldCountText: {
-    color: COLORS.goldBright,
-    fontSize: 12,
-    fontWeight: "800",
-  },
-  inviteCard: {
-    backgroundColor: COLORS.bgSurface,
-    borderWidth: 1,
-    borderColor: COLORS.borderGold,
+    justifyContent: "space-between",
+    gap: 10,
+    backgroundColor: "rgba(11, 22, 38, 0.92)",
     borderRadius: 14,
-    padding: 14,
-    gap: 12,
+    borderWidth: 1,
+    borderColor: HEXTECH.borderGold,
+    padding: 12,
   },
   inviteInfoCol: {
-    gap: 4,
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
   },
   inviteFromText: {
-    color: COLORS.textPrimary,
-    fontSize: 16,
-    fontWeight: "700",
+    color: HEXTECH.goldLight,
+    fontSize: 14,
+    fontWeight: "800",
   },
   inviteQueueText: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
+    color: HEXTECH.textSecondary,
+    fontSize: 12,
   },
   inviteActionsRow: {
     flexDirection: "row",
-    gap: 10,
+    alignItems: "center",
+    gap: 8,
   },
   inviteAcceptBtn: {
-    flex: 1,
-    minHeight: TOUCH_TARGET.min,
-    borderRadius: RADIUS.md,
-    backgroundColor: COLORS.cyan,
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
+    gap: 5,
+    backgroundColor: HEXTECH.cyan,
+    borderRadius: 10,
     paddingHorizontal: 12,
+    paddingVertical: 8,
   },
   inviteAcceptBtnText: {
-    color: COLORS.bgDeep,
-    fontSize: 14,
+    color: HEXTECH.bg,
+    fontSize: 12.5,
     fontWeight: "800",
   },
   inviteDeclineBtn: {
-    flex: 1,
-    minHeight: TOUCH_TARGET.min,
-    borderRadius: RADIUS.md,
-    backgroundColor: COLORS.crimsonSoft,
+    width: 34,
+    height: 34,
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: COLORS.crimson,
-    flexDirection: "row",
+    borderColor: "rgba(232, 64, 87, 0.45)",
+    backgroundColor: "rgba(232, 64, 87, 0.14)",
     alignItems: "center",
     justifyContent: "center",
-    gap: 6,
-    paddingHorizontal: 12,
   },
-  inviteDeclineBtnText: {
-    color: COLORS.crimson,
-    fontSize: 14,
-    fontWeight: "700",
-  },
-  heroHeader: {
-    gap: 4,
-  },
-  heroTitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  heroTitle: {
-    color: COLORS.textPrimary,
-    fontSize: 22,
-    fontWeight: "900",
-    letterSpacing: 1.8,
-  },
-  heroSubtitle: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-  },
-  modeStrip: {
+
+  // Image 5: 2x2 Visual Game Mode Cards
+  modeGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 10,
-  },
-  modeCard: {
-    flexGrow: 1,
-    flexBasis: "46%",
-    backgroundColor: COLORS.bgSurface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADIUS.lg,
-    paddingHorizontal: 10,
-    paddingVertical: 14,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  modeCardActive: {
-    borderColor: COLORS.gold,
-    backgroundColor: "rgba(18, 36, 62, 0.92)",
-  },
-  modeIconWrap: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  modeIconWrapActive: {
-    borderColor: COLORS.gold,
-    backgroundColor: COLORS.goldSoft,
-  },
-  modeCardTitle: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    fontWeight: "800",
-    textAlign: "center",
-  },
-  modeCardTitleActive: {
-    color: COLORS.goldBright,
-  },
-  modeCardSub: {
-    color: COLORS.textMuted,
-    fontSize: 10,
-    fontWeight: "600",
-    textAlign: "center",
-  },
-  offlineNoticePill: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-    backgroundColor: COLORS.goldSoft,
-    borderWidth: 1,
-    borderColor: COLORS.borderGold,
-    borderRadius: RADIUS.md,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-  },
-  offlineNoticeText: {
-    color: COLORS.goldBright,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  queueList: {
-    gap: 10,
-  },
-  queueRowCard: {
-    flexDirection: "row",
-    alignItems: "center",
+    justifyContent: "space-between",
     gap: 12,
-    backgroundColor: COLORS.bgSurface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADIUS.lg,
-    paddingHorizontal: 14,
-    paddingVertical: 14,
   },
-  queueRowCardRanked: {
-    borderColor: COLORS.borderGold,
-  },
-  queueRowCardOffline: {
-    opacity: 0.72,
-  },
-  queueRowInfo: {
-    flex: 1,
-    gap: 4,
-  },
-  queueTitleLine: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 7,
-  },
-  queueCardName: {
-    color: COLORS.textPrimary,
-    fontSize: 16,
-    fontWeight: "800",
-  },
-  rankedBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: COLORS.goldSoft,
-    borderWidth: 1,
-    borderColor: COLORS.gold,
-  },
-  rankedBadgeText: {
-    color: COLORS.gold,
-    fontSize: 10,
-    fontWeight: "800",
-    letterSpacing: 0.7,
-  },
-  queueCardDesc: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    lineHeight: 17,
-  },
-  playRowBtn: {
-    minHeight: 44,
-    minWidth: 86,
-    borderRadius: RADIUS.md,
-    backgroundColor: COLORS.cyan,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingHorizontal: 14,
-  },
-  playRowBtnGold: {
-    backgroundColor: COLORS.gold,
-  },
-  playRowBtnText: {
-    color: COLORS.bgDeep,
-    fontSize: 13,
-    fontWeight: "900",
-    letterSpacing: 0.6,
-  },
-  emptyCard: {
-    backgroundColor: COLORS.bgSurface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
+  visualModeCard: {
+    width: "48%",
+    minHeight: 176,
     borderRadius: 14,
-    padding: 24,
-    alignItems: "center",
-    gap: 10,
-  },
-  emptyTitle: {
-    color: COLORS.textPrimary,
-    fontSize: 16,
-    fontWeight: "700",
-  },
-  emptyDesc: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-    textAlign: "center",
-    lineHeight: 19,
-  },
-  lobbyHeaderCard: {
-    backgroundColor: COLORS.bgSurface,
     borderWidth: 1,
-    borderColor: COLORS.borderGold,
-    borderRadius: 16,
-    padding: 16,
-    gap: 12,
-  },
-  lobbyHeaderTop: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    justifyContent: "space-between",
-    gap: 12,
-  },
-  lobbyTitleCol: {
-    flex: 1,
-    gap: 6,
-  },
-  lobbyModeRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    flexWrap: "wrap",
-  },
-  lobbyModeTag: {
-    color: COLORS.cyan,
-    fontSize: 11,
-    fontWeight: "800",
-    letterSpacing: 1.1,
-  },
-  lobbyQueueTitle: {
-    color: COLORS.textPrimary,
-    fontSize: 20,
-    fontWeight: "900",
-  },
-  partySizeRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  partySizeText: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  leaveLobbyBtn: {
-    minHeight: 44,
-    minWidth: 88,
-    paddingHorizontal: 14,
-    borderRadius: 10,
-    backgroundColor: COLORS.crimsonSoft,
-    borderWidth: 1,
-    borderColor: COLORS.crimson,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  leaveLobbyBtnText: {
-    color: COLORS.crimson,
-    fontSize: 13,
-    fontWeight: "800",
-  },
-  restrictionBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    padding: 10,
-    borderRadius: 10,
-    backgroundColor: COLORS.amberSoft,
-    borderWidth: 1,
-    borderColor: COLORS.amber,
-  },
-  restrictionText: {
-    flex: 1,
-    color: COLORS.amber,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  panelCard: {
-    backgroundColor: COLORS.bgSurface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: 16,
-    padding: 16,
-    gap: 12,
-  },
-  panelHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  panelTitle: {
-    color: COLORS.goldBright,
-    fontSize: 12,
-    fontWeight: "800",
-    letterSpacing: 1.1,
-  },
-  roleGroupLabel: {
-    color: COLORS.textSecondary,
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: 0.9,
-  },
-  secondaryLabelRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-  fillHintText: {
-    color: COLORS.cyan,
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  rolePillGrid: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 8,
-  },
-  rolePill: {
-    minHeight: 48,
-    minWidth: 96,
-    flexGrow: 1,
-    flexBasis: "30%",
-    paddingHorizontal: 10,
-    borderRadius: 10,
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  rolePillPrimaryActive: {
-    backgroundColor: COLORS.goldSoft,
-    borderColor: COLORS.gold,
-  },
-  rolePillSecondaryActive: {
-    backgroundColor: COLORS.cyanSoft,
-    borderColor: COLORS.cyan,
-  },
-  rolePillMuted: {
-    opacity: 0.55,
-  },
-  rolePillText: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-    fontWeight: "700",
-  },
-  rolePillTextPrimaryActive: {
-    color: COLORS.goldBright,
-  },
-  rolePillTextSecondaryActive: {
-    color: COLORS.cyan,
-  },
-  roleDivider: {
-    height: 1,
-    backgroundColor: COLORS.border,
-    marginVertical: 2,
-  },
-  rosterHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 10,
-    flexWrap: "wrap",
-  },
-  inviteFriendsBtn: {
-    minHeight: 42,
-    paddingHorizontal: 14,
-    borderRadius: 10,
-    backgroundColor: COLORS.gold,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  inviteFriendsBtnText: {
-    color: COLORS.bgDeep,
-    fontSize: 13,
-    fontWeight: "800",
-  },
-  memberList: {
-    gap: 10,
-  },
-  memberRow: {
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: 12,
+    borderColor: "#1E2D45",
+    backgroundColor: "#0A1526",
+    overflow: "hidden",
     padding: 12,
+    justifyContent: "space-between",
+    position: "relative",
+  },
+  visualModeCardActive: {
+    borderWidth: 1.8,
+    borderColor: HEXTECH.gold,
+  },
+  modeArtLayer: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  modeArtImg: {
+    width: "100%",
+    height: "100%",
+  },
+  modeArtVignette: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(6, 15, 28, 0.56)",
+  },
+  modeCardTopRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
-    flexWrap: "wrap",
+    justifyContent: "space-between",
+    zIndex: 1,
   },
-  memberRowLocal: {
-    borderColor: COLORS.borderGold,
+  modeSelectedCheck: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: HEXTECH.gold,
+    alignItems: "center",
+    justifyContent: "center",
   },
-  memberAvatarWrap: {
-    position: "relative",
+  modeCardTextBottom: {
+    zIndex: 1,
+    gap: 4,
+    marginTop: 42,
+  },
+  visualModeTitle: {
+    color: "#FFFFFF",
+    fontFamily: FONTS.display,
+    fontSize: 16.5,
+    fontWeight: "800",
+    lineHeight: 20,
+  },
+  visualModeSub: {
+    color: "#B4C2D4",
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: "500",
+  },
+
+  // Image 5: Queue Options List
+  queueOptionsList: {
+    gap: 10,
+  },
+  queueOptionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+    backgroundColor: "rgba(11, 22, 38, 0.92)",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#1B2A40",
+    paddingVertical: 14,
+    paddingHorizontal: 14,
+    minHeight: 72,
+  },
+  queueOptionRowPressed: {
+    borderColor: HEXTECH.gold,
+    backgroundColor: "rgba(18, 34, 58, 0.96)",
+  },
+  queueOptionIconBox: {
     width: 44,
     height: 44,
+    borderRadius: 12,
+    backgroundColor: "#152338",
+    borderWidth: 1,
+    borderColor: "rgba(200, 170, 110, 0.25)",
+    alignItems: "center",
+    justifyContent: "center",
   },
-  readyBadgeDot: {
-    position: "absolute",
-    right: -1,
-    bottom: -1,
-    width: 13,
-    height: 13,
-    borderRadius: 7,
-    borderWidth: 2,
-    borderColor: HEXTECH.surfaceElevated,
-  },
-  memberInfoCol: {
+  queueOptionTextCol: {
     flex: 1,
-    minWidth: 140,
-    gap: 5,
+    minWidth: 0,
+    gap: 3,
   },
-  memberNameLine: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  memberName: {
-    color: COLORS.textPrimary,
-    fontSize: 15,
-    fontWeight: "700",
-    flexShrink: 1,
-  },
-  youBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: COLORS.cyanSoft,
-    borderWidth: 1,
-    borderColor: COLORS.cyan,
-  },
-  youBadgeText: {
-    color: COLORS.cyan,
-    fontSize: 10,
+  queueOptionTitle: {
+    color: "#FFFFFF",
+    fontFamily: FONTS.display,
+    fontSize: 16,
     fontWeight: "800",
   },
-  leaderBadge: {
-    flexDirection: "row",
+  queueOptionSub: {
+    color: HEXTECH.textSecondary,
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
+  emptyQueueCard: {
     alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: COLORS.goldSoft,
+    justifyContent: "center",
+    padding: 24,
+    borderRadius: 14,
+    backgroundColor: "rgba(11, 22, 38, 0.85)",
     borderWidth: 1,
-    borderColor: COLORS.gold,
-  },
-  leaderBadgeText: {
-    color: COLORS.gold,
-    fontSize: 10,
-    fontWeight: "800",
-  },
-  memberMetaLine: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-  },
-  readyStatusInline: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-  readyStatusText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  memberLanesInline: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-  laneSep: {
-    color: COLORS.textMuted,
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  memberActionsRow: {
-    flexDirection: "row",
-    alignItems: "center",
+    borderColor: HEXTECH.border,
     gap: 8,
   },
-  memberPromoteBtn: {
-    minHeight: 40,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    backgroundColor: COLORS.goldSoft,
+  emptyQueueText: {
+    color: HEXTECH.textSecondary,
+    fontSize: 13,
+    textAlign: "center",
+  },
+
+  // Image 4: Active Matchmade Lobby
+  lobbyBanner: {
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: COLORS.borderGold,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
+    borderColor: "rgba(200, 170, 110, 0.35)",
+    minHeight: 124,
+    padding: 14,
+    justifyContent: "space-between",
+    overflow: "hidden",
+    backgroundColor: "#103532",
+    position: "relative",
   },
-  memberPromoteText: {
-    color: COLORS.goldBright,
-    fontSize: 12,
-    fontWeight: "700",
+  lobbyBannerArt: {
+    width: "100%",
+    height: "100%",
+    opacity: 0.45,
   },
-  memberKickBtn: {
-    minHeight: 40,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    backgroundColor: COLORS.crimsonSoft,
-    borderWidth: 1,
-    borderColor: COLORS.crimson,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
+  lobbyBannerOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(12, 42, 40, 0.62)",
   },
-  memberKickText: {
-    color: COLORS.crimson,
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  outgoingInvitesBox: {
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-    paddingTop: 12,
-    gap: 8,
-  },
-  outgoingInvitesLabel: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: "800",
-    letterSpacing: 1,
-  },
-  outgoingInviteChips: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 8,
-  },
-  outgoingInviteChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: COLORS.bgInput,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-  },
-  outgoingInviteName: {
-    color: COLORS.textPrimary,
-    fontSize: 12,
-    fontWeight: "600",
-    maxWidth: 140,
-  },
-  outgoingInviteState: {
-    color: COLORS.textSecondary,
-    fontSize: 11,
-    fontWeight: "800",
-  },
-  bottomDock: {
-    backgroundColor: ACCENT_SOFT.dockGlass,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.borderGold,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 14,
-    gap: 10,
-  },
-  dockTopRow: {
+  lobbyBannerTopRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
+    zIndex: 1,
   },
-  autoAcceptPill: {
-    minHeight: 40,
-    paddingHorizontal: 12,
-    borderRadius: 20,
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  autoAcceptPillActive: {
-    backgroundColor: COLORS.cyanSoft,
-    borderColor: COLORS.cyan,
-  },
-  autoAcceptText: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
+  lobbyBannerTitle: {
+    flex: 1,
+    color: "#FFFFFF",
+    fontFamily: FONTS.display,
+    fontSize: 19,
     fontWeight: "800",
+    letterSpacing: 0.4,
   },
-  autoAcceptTextActive: {
-    color: COLORS.cyan,
-  },
-  timerReadout: {
+  lobbyBannerRightControls: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 10,
-    backgroundColor: COLORS.bgInput,
+    gap: 8,
+  },
+  autoAcceptChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    backgroundColor: "rgba(6, 15, 28, 0.65)",
     borderWidth: 1,
-    borderColor: COLORS.cyanDark,
+    borderColor: "rgba(255, 255, 255, 0.18)",
   },
-  timerElapsedText: {
-    color: COLORS.cyan,
-    fontSize: 15,
-    fontWeight: "900",
-    fontVariant: ["tabular-nums"],
+  autoAcceptChipActive: {
+    borderColor: HEXTECH.cyan,
+    backgroundColor: "rgba(10, 200, 185, 0.18)",
   },
-  timerEstText: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    fontWeight: "600",
-    fontVariant: ["tabular-nums"],
-  },
-  dockStatusHint: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
+  autoAcceptChipText: {
+    color: HEXTECH.textSecondary,
+    fontSize: 11,
     fontWeight: "700",
   },
-  queueErrorRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 8,
-    backgroundColor: COLORS.crimsonSoft,
-    borderWidth: 1,
-    borderColor: COLORS.crimson,
-  },
-  queueErrorText: {
-    flex: 1,
-    color: COLORS.crimson,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  findMatchBtn: {
-    minHeight: TOUCH_TARGET.cta,
-    borderRadius: RADIUS.md,
-    backgroundColor: COLORS.cyan,
-    borderWidth: 2,
-    borderColor: COLORS.gold,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 10,
-  },
-  findMatchBtnDisabled: {
-    backgroundColor: COLORS.bgElevated,
-    borderColor: COLORS.border,
-  },
-  findMatchBtnText: {
-    color: COLORS.bgDeep,
-    fontSize: 17,
-    fontWeight: "900",
-    letterSpacing: 1.6,
-  },
-  findMatchBtnTextDisabled: {
-    color: COLORS.textMuted,
-  },
-  cancelQueueBtn: {
-    minHeight: TOUCH_TARGET.cta,
-    borderRadius: RADIUS.md,
-    backgroundColor: COLORS.crimson,
-    borderWidth: 1,
-    borderColor: "#FF6B81",
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 10,
-  },
-  cancelQueueBtnText: {
-    color: COLORS.textPrimary,
-    fontSize: 16,
-    fontWeight: "900",
-    letterSpacing: 1.5,
-  },
-  sheetSearchRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    minHeight: 48,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: COLORS.bgInput,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    marginBottom: 12,
-  },
-  sheetSearchInput: {
-    flex: 1,
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    paddingVertical: 8,
-  },
-  clearSearchBtn: {
-    width: 32,
-    height: 32,
+  bannerCloseBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "rgba(6, 15, 28, 0.45)",
     alignItems: "center",
     justifyContent: "center",
   },
-  sheetEmptyBox: {
-    paddingVertical: 28,
+  lobbyBannerBottomRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    justifyContent: "space-between",
+    marginTop: 14,
+    zIndex: 1,
+  },
+  slotSilhouettesRow: {
+    flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 6,
   },
-  sheetEmptyText: {
-    color: COLORS.textSecondary,
-    fontSize: 14,
-    textAlign: "center",
-  },
-  sheetFriendList: {
+
+  // Party Cards
+  partyList: {
     gap: 10,
   },
-  sheetFriendRow: {
+  playerCard: {
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    padding: 10,
-    borderRadius: 12,
-    backgroundColor: COLORS.bgElevated,
+    backgroundColor: "rgba(11, 22, 38, 0.92)",
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: COLORS.border,
-  },
-  sheetAvatarWrap: {
+    borderColor: "#1B2A40",
+    paddingVertical: 14,
+    paddingHorizontal: 14,
     position: "relative",
-    width: 40,
-    height: 40,
+    overflow: "hidden",
   },
-  presenceDot: {
+  playerCardLeader: {
+    borderColor: "rgba(200, 170, 110, 0.42)",
+  },
+  leaderRibbon: {
     position: "absolute",
-    right: -1,
-    bottom: -1,
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    borderWidth: 2,
-    borderColor: HEXTECH.surfaceElevated,
+    top: 0,
+    left: 0,
+    backgroundColor: HEXTECH.gold,
+    paddingHorizontal: 10,
+    paddingVertical: 2,
+    borderBottomRightRadius: 8,
+    zIndex: 2,
   },
-  sheetFriendInfo: {
+  leaderRibbonText: {
+    color: HEXTECH.bg,
+    fontSize: 9,
+    fontWeight: "900",
+    letterSpacing: 0.9,
+  },
+  playerAvatarCol: {
+    position: "relative",
+    alignItems: "center",
+    paddingBottom: 6,
+    marginTop: 4,
+  },
+  playerAvatarRing: {
+    padding: 2,
+    borderRadius: 28,
+    borderWidth: 1.8,
+    borderColor: HEXTECH.gold,
+    backgroundColor: HEXTECH.bg,
+  },
+  playerLevelPill: {
+    position: "absolute",
+    bottom: 0,
+    backgroundColor: HEXTECH.bg,
+    borderWidth: 1,
+    borderColor: HEXTECH.borderGold,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+  },
+  playerLevelText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "800",
+  },
+  playerIdentityCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3,
+  },
+  playerNameText: {
+    color: "#FFFFFF",
+    fontSize: 16.5,
+    fontWeight: "800",
+  },
+  playerRankText: {
+    color: HEXTECH.gold,
+    fontFamily: FONTS.display,
+    fontSize: 11.5,
+    fontWeight: "700",
+    letterSpacing: 0.7,
+  },
+  playerRolesRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  roleSquarePrimary: {
+    width: 44,
+    height: 44,
+    borderRadius: 10,
+    backgroundColor: HEXTECH.gold,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  roleSquareSecondary: {
+    width: 44,
+    height: 44,
+    borderRadius: 10,
+    backgroundColor: "#162438",
+    borderWidth: 1,
+    borderColor: "#253752",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  roleSquareEmpty: {
+    backgroundColor: "#111F33",
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: HEXTECH.borderGold,
+  },
+  teammateActionsCol: {
+    flexDirection: "row",
+    gap: 6,
+  },
+  miniActionBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    backgroundColor: "rgba(200, 170, 110, 0.14)",
+    borderWidth: 1,
+    borderColor: HEXTECH.borderGold,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  miniActionBtnDanger: {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    backgroundColor: "rgba(232, 64, 87, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(232, 64, 87, 0.4)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  // Image 4: Invite Friend Row
+  inviteFriendCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+    backgroundColor: "rgba(11, 22, 38, 0.88)",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#1B2A40",
+    paddingVertical: 14,
+    paddingHorizontal: 14,
+  },
+  inviteCircleIcon: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: "#182538",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inviteFriendTextCol: {
     flex: 1,
     gap: 2,
   },
-  sheetFriendName: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
+  inviteFriendTitle: {
+    color: HEXTECH.gold,
+    fontFamily: FONTS.display,
+    fontSize: 15.5,
     fontWeight: "700",
   },
-  sheetFriendStatus: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
+  inviteFriendSub: {
+    color: HEXTECH.textSecondary,
+    fontSize: 12.5,
+    fontWeight: "500",
   },
-  sheetInviteBtn: {
-    minHeight: 44,
+
+  // Image 4: Floating Bottom Matchmaking Dock
+  dockWrap: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
     paddingHorizontal: 14,
-    borderRadius: 10,
-    backgroundColor: COLORS.cyan,
+    paddingBottom: 12,
+    paddingTop: 6,
+  },
+  dockPill: {
+    maxWidth: 680,
+    width: "100%",
+    alignSelf: "center",
+    backgroundColor: "rgba(11, 23, 40, 0.97)",
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: "#1E304A",
+    padding: 10,
+    gap: 8,
+  },
+  dockActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  dockRolePrimary: {
+    width: 50,
+    height: 50,
+    borderRadius: 12,
+    backgroundColor: HEXTECH.gold,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  dockRoleSecondary: {
+    width: 50,
+    height: 50,
+    borderRadius: 12,
+    backgroundColor: "#16263B",
+    borderWidth: 1,
+    borderColor: "#263B58",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  dockRoleUnselected: {
+    backgroundColor: "#111E31",
+    borderWidth: 1.5,
+    borderStyle: "dashed",
+    borderColor: HEXTECH.gold,
+  },
+  findMatchBtn: {
+    flex: 1,
+    minHeight: 50,
+    borderRadius: 14,
+    backgroundColor: HEXTECH.cyan,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 16,
+  },
+  findMatchBtnDisabled: {
+    backgroundColor: "#1B2B40",
+    opacity: 0.62,
+  },
+  findMatchText: {
+    color: "#FFFFFF",
+    fontSize: 15,
+    fontWeight: "900",
+    letterSpacing: 1.2,
+  },
+  dockGuidanceNote: {
+    color: HEXTECH.goldLight,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: "600",
+    textAlign: "center",
+    paddingHorizontal: 6,
+  },
+  searchingDockRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    paddingHorizontal: 4,
+  },
+  searchingTimerCol: {
+    flex: 1,
+    gap: 2,
+  },
+  searchingLabel: {
+    color: HEXTECH.cyan,
+    fontSize: 10.5,
+    fontWeight: "800",
+    letterSpacing: 1.1,
+  },
+  searchingTimerText: {
+    color: "#FFFFFF",
+    fontSize: 17,
+    fontWeight: "800",
+    fontVariant: ["tabular-nums"],
+  },
+  cancelQueueBtn: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
+    backgroundColor: HEXTECH.crimson,
+    borderRadius: 12,
+    minHeight: 46,
+    paddingHorizontal: 18,
   },
-  sheetInviteBtnText: {
-    color: COLORS.bgDeep,
-    fontSize: 13,
-    fontWeight: "800",
+  cancelQueueText: {
+    color: "#FFFFFF",
+    fontSize: 13.5,
+    fontWeight: "900",
+    letterSpacing: 0.8,
   },
-  statusPillEmerald: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: COLORS.emeraldSoft,
-    borderWidth: 1,
-    borderColor: COLORS.emerald,
+
+  // Role Picker Bottom Sheet
+  roleSheetBody: {
+    gap: 10,
+    paddingBottom: 10,
   },
-  statusPillEmeraldText: {
-    color: COLORS.emerald,
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  statusPillGold: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: COLORS.goldSoft,
-    borderWidth: 1,
-    borderColor: COLORS.gold,
-  },
-  statusPillGoldText: {
-    color: COLORS.gold,
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  sheetInvitesSummary: {
-    marginTop: 16,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-    gap: 8,
-  },
-  sheetSubHeading: {
-    color: COLORS.textMuted,
+  roleSheetLabel: {
+    color: HEXTECH.gold,
     fontSize: 11,
     fontWeight: "800",
-    letterSpacing: 1,
+    letterSpacing: 1.2,
   },
-  sheetInviteStatusRow: {
+  roleGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  roleOptionBtn: {
+    width: "31%",
+    minHeight: TOUCH_TARGET.min,
+    borderRadius: 11,
+    backgroundColor: "rgba(15, 29, 50, 0.9)",
+    borderWidth: 1,
+    borderColor: HEXTECH.border,
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    backgroundColor: COLORS.bgInput,
+    justifyContent: "center",
+    gap: 7,
+    paddingHorizontal: 8,
   },
-  sheetInviteStatusName: {
-    color: COLORS.textPrimary,
-    fontSize: 13,
-    fontWeight: "600",
-    flex: 1,
+  roleOptionBtnPrimarySelected: {
+    borderColor: HEXTECH.gold,
+    backgroundColor: "rgba(200, 170, 110, 0.22)",
   },
-  sheetInviteStatusBadge: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    fontWeight: "800",
+  roleOptionBtnSecondarySelected: {
+    borderColor: HEXTECH.cyan,
+    backgroundColor: "rgba(10, 200, 185, 0.2)",
   },
-  btnDisabled: {
+  roleOptionBtnDimmed: {
     opacity: 0.45,
   },
-  pressed: {
-    opacity: 0.78,
+  roleOptionText: {
+    color: HEXTECH.textSecondary,
+    fontSize: 12.5,
+    fontWeight: "700",
+  },
+  roleOptionTextSelected: {
+    color: HEXTECH.goldLight,
+    fontWeight: "800",
+  },
+  roleDoneBtn: {
+    marginTop: 6,
+    minHeight: TOUCH_TARGET.min,
+    borderRadius: 12,
+    backgroundColor: HEXTECH.cyan,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  roleDoneBtnText: {
+    color: HEXTECH.bg,
+    fontSize: 14,
+    fontWeight: "900",
+    letterSpacing: 1,
+  },
+
+  // Invite Friends Sheet
+  inviteSearchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "rgba(5, 16, 31, 0.9)",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: HEXTECH.border,
+    paddingHorizontal: 10,
+    minHeight: 42,
+    marginBottom: 10,
+  },
+  inviteSearchInput: {
+    flex: 1,
+    color: HEXTECH.text,
+    fontSize: 14,
+  },
+  clearInputBtn: {
+    padding: 4,
+  },
+  emptyInviteBox: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 28,
+    gap: 8,
+  },
+  emptyInviteText: {
+    color: HEXTECH.textSecondary,
+    fontSize: 13,
+  },
+  inviteFriendsList: {
+    gap: 8,
+  },
+  inviteFriendRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: "rgba(15, 29, 50, 0.85)",
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: HEXTECH.border,
+    padding: 10,
+  },
+  friendAvatarWrap: {
+    position: "relative",
+  },
+  presenceDot: {
+    position: "absolute",
+    right: 0,
+    bottom: 0,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: HEXTECH.surface,
+  },
+  friendNameCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  friendNameText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  friendStatusText: {
+    color: HEXTECH.textSecondary,
+    fontSize: 12,
+  },
+  inPartyTag: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    backgroundColor: "rgba(34, 197, 94, 0.16)",
+  },
+  inPartyTagText: {
+    color: HEXTECH.green,
+    fontSize: 11.5,
+    fontWeight: "700",
+  },
+  pendingTag: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    backgroundColor: "rgba(200, 170, 110, 0.16)",
+  },
+  pendingTagText: {
+    color: HEXTECH.gold,
+    fontSize: 11.5,
+    fontWeight: "700",
+  },
+  sendInviteBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: HEXTECH.gold,
+    borderRadius: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  sendInviteBtnText: {
+    color: HEXTECH.bg,
+    fontSize: 12.5,
+    fontWeight: "800",
   },
 });
 

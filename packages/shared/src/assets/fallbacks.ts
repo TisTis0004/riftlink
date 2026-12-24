@@ -25,6 +25,13 @@ export type RankTierKey =
   | "GRANDMASTER"
   | "CHALLENGER";
 
+export type GameModeAssetKey =
+  | "sr"
+  | "aram"
+  | "featured"
+  | "training"
+  | "custom";
+
 const GOLD = "#C8AA6E";
 const GOLD_LIGHT = "#F0E6D2";
 const GOLD_DARK = "#785A28";
@@ -238,3 +245,129 @@ export const PROFILE_PLACEHOLDER_SVG: string = toSvgDataUri(`
     <polygon points="32,12 35,16 32,19 29,16" fill="${CYAN}"/>
   </svg>
 `);
+
+/**
+ * League-Client beveled gold & cyan map/mode crest SVGs for offline fallback.
+ */
+export const GAME_MODE_CREST_SVGS: Record<GameModeAssetKey, string> = {
+  sr: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+      <path d="M10 18L18 10H46L54 18V46L46 54H18L10 46V18Z" fill="${OBSIDIAN}" stroke="${GOLD}" stroke-width="3"/>
+      <path d="M16 21L21 16H43L48 21V43L43 48H21L16 43V21Z" fill="#0B3B59" stroke="${GOLD_DARK}" stroke-width="1.5"/>
+      <path d="M18 42L42 18L46 22L22 46L18 42Z" fill="${CYAN}" opacity="0.9"/>
+      <path d="M21 16H36L16 36V21L21 16Z" fill="#165C75" opacity="0.7"/>
+      <path d="M43 48H28L48 28V43L43 48Z" fill="#165C75" opacity="0.7"/>
+      <circle cx="32" cy="32" r="3" fill="${GOLD_LIGHT}"/>
+    </svg>
+  `),
+  aram: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+      <path d="M14 44L44 14L52 22L22 52L14 44Z" fill="${OBSIDIAN}" stroke="${GOLD}" stroke-width="3"/>
+      <path d="M19 44L44 19L47 22L22 47L19 44Z" fill="#164A6E"/>
+      <path d="M24 39L39 24" stroke="${CYAN}" stroke-width="3.5" stroke-linecap="round"/>
+      <circle cx="22" cy="42" r="3" fill="${GOLD_LIGHT}"/>
+      <circle cx="42" cy="22" r="3" fill="${GOLD_LIGHT}"/>
+    </svg>
+  `),
+  featured: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+      <path d="M24 12H40L37 26L49 47C51 50 49 54 45 54H19C15 54 13 50 15 47L27 26L24 12Z" fill="${OBSIDIAN}" stroke="${GOLD}" stroke-width="3"/>
+      <path d="M22 44H42L45 49H19L22 44Z" fill="${CYAN}" opacity="0.85"/>
+      <path d="M26 12H38" stroke="${GOLD_LIGHT}" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="32" cy="37" r="3.5" fill="${GOLD}"/>
+    </svg>
+  `),
+  training: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+      <circle cx="32" cy="32" r="24" fill="${OBSIDIAN}" stroke="${GOLD}" stroke-width="3"/>
+      <circle cx="32" cy="32" r="15" fill="#102540" stroke="${GOLD_DARK}" stroke-width="2"/>
+      <circle cx="32" cy="32" r="7" fill="${CYAN}"/>
+      <path d="M32 6V16M32 48V58M6 32H16M48 32H58" stroke="${GOLD_LIGHT}" stroke-width="2.5" stroke-linecap="round"/>
+    </svg>
+  `),
+  custom: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+      <polygon points="32,7 54,19 54,45 32,57 10,45 10,19" fill="${OBSIDIAN}" stroke="${GOLD}" stroke-width="3"/>
+      <path d="M21 43L43 21M43 43L21 21" stroke="${CYAN}" stroke-width="3.5" stroke-linecap="round"/>
+      <circle cx="32" cy="32" r="5" fill="${GOLD_LIGHT}"/>
+    </svg>
+  `),
+};
+
+/**
+ * Atmospheric dark top-down stylized map illustration SVGs for game mode cards.
+ */
+export const GAME_MODE_CARD_ART_SVGS: Record<GameModeAssetKey, string> = {
+  sr: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 320" fill="none">
+      <defs>
+        <linearGradient id="srBg" x1="0" y1="0" x2="400" y2="320" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#132928"/>
+          <stop offset="0.55" stop-color="#0D1E2E"/>
+          <stop offset="1" stop-color="#07101D"/>
+        </linearGradient>
+      </defs>
+      <rect width="400" height="320" fill="url(#srBg)"/>
+      <path d="M55 255V60H340" stroke="#364C45" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" opacity="0.65"/>
+      <path d="M60 260H345V65" stroke="#364C45" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" opacity="0.65"/>
+      <path d="M65 255L335 65" stroke="#4D6659" stroke-width="18" stroke-linecap="round" opacity="0.72"/>
+      <path d="M120 55C180 120 220 200 280 265" stroke="#0AC8B9" stroke-width="26" stroke-linecap="round" opacity="0.22"/>
+      <circle cx="72" cy="248" r="28" fill="#0AC8B9" opacity="0.25"/>
+      <circle cx="328" cy="72" r="28" fill="#C8AA6E" opacity="0.22"/>
+    </svg>
+  `),
+  aram: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 320" fill="none">
+      <defs>
+        <linearGradient id="aramBg" x1="0" y1="0" x2="400" y2="320" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#0F263F"/>
+          <stop offset="0.5" stop-color="#0A1B32"/>
+          <stop offset="1" stop-color="#060E1C"/>
+        </linearGradient>
+      </defs>
+      <rect width="400" height="320" fill="url(#aramBg)"/>
+      <path d="M40 280L360 40" stroke="#1E4B73" stroke-width="64" stroke-linecap="round" opacity="0.62"/>
+      <path d="M40 280L360 40" stroke="#0AC8B9" stroke-width="10" stroke-dasharray="14 14" opacity="0.35"/>
+      <circle cx="95" cy="238" r="22" fill="#38BDF8" opacity="0.28"/>
+      <circle cx="305" cy="82" r="22" fill="#C8AA6E" opacity="0.25"/>
+    </svg>
+  `),
+  featured: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 320" fill="none">
+      <defs>
+        <radialGradient id="featBg" cx="50%" cy="38%" r="70%">
+          <stop offset="0" stop-color="#28213D"/>
+          <stop offset="0.6" stop-color="#111A30"/>
+          <stop offset="1" stop-color="#060D1A"/>
+        </radialGradient>
+      </defs>
+      <rect width="400" height="320" fill="url(#featBg)"/>
+      <circle cx="200" cy="145" r="88" stroke="${GOLD}" stroke-width="3" opacity="0.32"/>
+      <circle cx="200" cy="145" r="56" stroke="${CYAN}" stroke-width="2" stroke-dasharray="8 8" opacity="0.45"/>
+      <polygon points="200,72 262,145 200,218 138,145" fill="${GOLD}" opacity="0.1"/>
+    </svg>
+  `),
+  training: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 320" fill="none">
+      <defs>
+        <linearGradient id="trBg" x1="0" y1="0" x2="400" y2="320" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#112838"/>
+          <stop offset="0.55" stop-color="#0B192B"/>
+          <stop offset="1" stop-color="#060E1A"/>
+        </linearGradient>
+      </defs>
+      <rect width="400" height="320" fill="url(#trBg)"/>
+      <circle cx="200" cy="145" r="90" stroke="${CYAN}" stroke-width="2.5" opacity="0.24"/>
+      <circle cx="200" cy="145" r="52" stroke="${GOLD}" stroke-width="2" opacity="0.32"/>
+      <path d="M200 45V245M100 145H300" stroke="${GOLD}" stroke-width="1.5" opacity="0.24"/>
+    </svg>
+  `),
+  custom: toSvgDataUri(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 320" fill="none">
+      <rect width="400" height="320" fill="#0A192B"/>
+      <path d="M0 160H400" stroke="${GOLD}" stroke-width="1.5" opacity="0.22"/>
+      <circle cx="110" cy="145" r="56" fill="#0AC8B9" opacity="0.16"/>
+      <circle cx="290" cy="145" r="56" fill="#E84057" opacity="0.16"/>
+    </svg>
+  `),
+};

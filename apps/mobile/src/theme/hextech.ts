@@ -32,4 +32,9 @@ export const RADIUS = {
   pill: 999,
 } as const;
 
+export const FONTS = {
+  display: '"Cinzel", Georgia, "Times New Roman", serif',
+  body: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+} as const;
+
 export type HextechColorKey = keyof typeof HEXTECH;

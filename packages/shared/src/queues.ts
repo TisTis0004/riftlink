@@ -3,6 +3,9 @@ import type { GameQueue } from "./lcu-types.js";
 /** Synthetic queue ID used across RiftLink for launching a Practice Tool custom lobby. */
 export const PRACTICE_TOOL_QUEUE_ID = -1;
 
+/** Synthetic queue ID used across RiftLink for launching a Custom Game lobby. */
+export const CUSTOM_GAME_QUEUE_ID = -2;
+
 export type KnownQueueGroup = "sr" | "aram" | "featured" | "coop";
 
 export interface KnownQueueMetadata {
@@ -322,6 +325,9 @@ export function getCleanQueueDisplayName(
     .toUpperCase();
   if (queueId === PRACTICE_TOOL_QUEUE_ID || upperMode === "PRACTICETOOL") {
     return "Practice Tool";
+  }
+  if (queueId === CUSTOM_GAME_QUEUE_ID) {
+    return "Custom Game";
   }
 
   const known = KNOWN_QUEUE_CATALOG[queueId];

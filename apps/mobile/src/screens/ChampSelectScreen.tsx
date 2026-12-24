@@ -511,46 +511,118 @@ export function ChampSelectScreen({
     return map;
   }, [allActions]);
 
-  // Bans (5 Ally + 5 Enemy)
-  const { allyBans, enemyBans, bannedIds } = useMemo(() => {
-    const ally: number[] = [];
-    const enemy: number[] = [];
-    const bannedSet = new Set<number>();
-
-    if (champSelect) {
-      for (const id of champSelect.bans?.myTeamBans ?? []) {
-        if (id > 0) {
-          ally.push(id);
-          bannedSet.add(id);
-        }
-      }
-      for (const id of champSelect.bans?.theirTeamBans ?? []) {
-        if (id > 0) {
-          enemy.push(id);
-          bannedSet.add(id);
-        }
-      }
-      for (const action of allActions) {
-        if (action.type === "ban" && action.completed && action.championId > 0) {
-          bannedSet.add(action.championId);
-          if (action.isAllyAction) {
-            if (!ally.includes(action.championId)) ally.push(action.championId);
-          } else {
-            if (!enemy.includes(action.championId)) enemy.push(action.championId);
-          }
-        }
-      }
+  // Bans (5 Ally + 5 Enemy) with player attribution so users clearly see who banned whom
+  const { allyBanSlots, enemyBanSlots, bannedIds } = useMemo(() => {
+    interface AttributedBanSlot {
+      slotIndex: number;
+      championId: number;
+      actorCellId: number | null;
+      bannerLabel: string;
+      isInProgress: boolean;
     }
 
-    while (ally.length < 5) ally.push(0);
-    while (enemy.length < 5) enemy.push(0);
+    const formatShortPosition = (pos?: string): string => {
+      switch ((pos || "").toUpperCase()) {
+        case "TOP":
+          return "Top";
+        case "JUNGLE":
+          return "Jgl";
+        case "MIDDLE":
+        case "MID":
+          return "Mid";
+        case "BOTTOM":
+        case "BOT":
+          return "Bot";
+        case "UTILITY":
+        case "SUPPORT":
+          return "Sup";
+        default:
+          return "";
+      }
+    };
+
+    const bannedSet = new Set<number>();
+
+    const buildTeamBanSlots = (
+      team: ChampSelectTeamMember[],
+      rawTeamBans: number[],
+      isAlly: boolean
+    ): AttributedBanSlot[] => {
+      const slots: AttributedBanSlot[] = Array.from({ length: 5 }, (_, idx) => {
+        const member = team[idx];
+        const isMe = isAlly && member?.cellId === localCellId;
+        const posLabel = formatShortPosition(member?.assignedPosition);
+        const rawName = (member?.gameName || member?.displayName || "").split("#")[0].trim();
+        const bannerLabel = isMe
+          ? "YOU"
+          : isAlly
+            ? rawName || posLabel || `Ally ${idx + 1}`
+            : posLabel || (rawName && !/^enemy/i.test(rawName) ? rawName : `P${idx + 1}`);
+        return {
+          slotIndex: idx,
+          championId: 0,
+          actorCellId: member?.cellId ?? null,
+          bannerLabel,
+          isInProgress: false,
+        };
+      });
+
+      const placedChampIds = new Set<number>();
+
+      // 1. Attribute bans directly via actorCellId from actions
+      for (const action of allActions) {
+        if (action.type !== "ban") continue;
+        if (action.isAllyAction !== isAlly) continue;
+        const slot = slots.find((s) => s.actorCellId === action.actorCellId);
+        if (action.completed && action.championId > 0) {
+          bannedSet.add(action.championId);
+          if (slot && slot.championId === 0) {
+            slot.championId = action.championId;
+            placedChampIds.add(action.championId);
+          } else {
+            const open = slots.find((s) => s.championId === 0);
+            if (open) {
+              open.championId = action.championId;
+              placedChampIds.add(action.championId);
+            }
+          }
+        } else if (action.isInProgress && !action.completed && slot) {
+          slot.isInProgress = true;
+        }
+      }
+
+      // 2. Fill any remaining unattributed bans from session.bans arrays
+      for (const id of rawTeamBans) {
+        if (id <= 0) continue;
+        bannedSet.add(id);
+        if (placedChampIds.has(id)) continue;
+        const open = slots.find((s) => s.championId === 0);
+        if (open) {
+          open.championId = id;
+          placedChampIds.add(id);
+        }
+      }
+
+      return slots;
+    };
+
+    const allySlots = buildTeamBanSlots(
+      champSelect?.myTeam ?? [],
+      champSelect?.bans?.myTeamBans ?? [],
+      true
+    );
+    const enemySlots = buildTeamBanSlots(
+      champSelect?.theirTeam ?? [],
+      champSelect?.bans?.theirTeamBans ?? [],
+      false
+    );
 
     return {
-      allyBans: ally.slice(0, 5),
-      enemyBans: enemy.slice(0, 5),
+      allyBanSlots: allySlots,
+      enemyBanSlots: enemySlots,
       bannedIds: bannedSet,
     };
-  }, [champSelect, allActions]);
+  }, [champSelect, allActions, localCellId]);
 
   // Already picked champions & ally hover intentions
   const { pickedIds, allyHoverIds } = useMemo(() => {
@@ -970,7 +1042,6 @@ export function ChampSelectScreen({
             : 0
         : 0;
     const displayChampId = lockedChampId || hoveredChampId;
-    const isHovering = lockedChampId === 0 && hoveredChampId > 0;
     const champMeta =
       displayChampId > 0 ? service.getChampion(displayChampId) : undefined;
 
@@ -1051,12 +1122,6 @@ export function ChampSelectScreen({
               <Swords size={14} color={HEXTECH.textMuted} />
             </View>
           )}
-
-          {isHovering ? (
-            <View style={styles.hoverBadge}>
-              <Text style={styles.hoverBadgeText}>HOVER</Text>
-            </View>
-          ) : null}
         </View>
       </View>
     );
@@ -1235,67 +1300,109 @@ export function ChampSelectScreen({
         contentContainerStyle={styles.arenaScrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Compact 5v5 Bans Header Strip */}
+        {/* Clear, Attributed 5v5 Bans Header Strip */}
         <View testID="champ-select-bans-strip" style={styles.bansStrip}>
           <View style={styles.bansSide}>
-            <Text style={styles.bansLabelAlly}>YOUR BANS</Text>
+            <Text style={styles.bansLabelAlly}>YOUR TEAM BANS</Text>
             <View style={styles.bansSlotsRow}>
-              {allyBans.map((champId, idx) => (
-                <View
-                  key={`ally-ban-${idx}`}
-                  style={[
-                    styles.banSquare,
-                    champId > 0 && styles.banSquareFilled,
-                  ]}
-                >
-                  {champId > 0 ? (
-                    <>
-                      <CdnImage
-                        source={service.getChampionIconUrl(champId)}
-                        size={26}
-                        borderRadius={4}
-                        style={styles.banImageDimmed}
-                      />
-                      <View pointerEvents="none" style={styles.banOverlayIcon}>
-                        <Ban size={14} color={HEXTECH.crimson} />
-                      </View>
-                    </>
-                  ) : null}
-                </View>
-              ))}
+              {allyBanSlots.map((slot) => {
+                const bannedChamp =
+                  slot.championId > 0 ? service.getChampion(slot.championId) : undefined;
+                return (
+                  <View
+                    key={`ally-ban-${slot.slotIndex}`}
+                    testID={`ally-ban-slot-${slot.slotIndex}`}
+                    accessibilityLabel={
+                      bannedChamp
+                        ? `${slot.bannerLabel} banned ${bannedChamp.name}`
+                        : `${slot.bannerLabel} ban slot`
+                    }
+                    style={styles.banSlotCol}
+                  >
+                    <View
+                      style={[
+                        styles.banSquare,
+                        slot.championId > 0 && styles.banSquareFilledAlly,
+                        slot.isInProgress && styles.banSquareActive,
+                      ]}
+                    >
+                      {slot.championId > 0 ? (
+                        <>
+                          <CdnImage
+                            source={service.getChampionIconUrl(slot.championId)}
+                            size={38}
+                            borderRadius={6}
+                            alt={bannedChamp?.name ?? `Ban ${slot.championId}`}
+                          />
+                          <View pointerEvents="none" style={styles.banCornerBadge}>
+                            <Ban size={8} color="#FFFFFF" />
+                          </View>
+                        </>
+                      ) : (
+                        <Ban size={12} color={HEXTECH.border} />
+                      )}
+                    </View>
+                    <Text
+                      style={[
+                        styles.banBannerLabel,
+                        slot.bannerLabel === "YOU" && styles.banBannerLabelSelf,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {slot.bannerLabel}
+                    </Text>
+                  </View>
+                );
+              })}
             </View>
           </View>
 
-          <View style={styles.bansDivider}>
-            <Ban size={13} color={HEXTECH.crimson} />
-          </View>
-
           <View style={[styles.bansSide, styles.bansSideRight]}>
-            <Text style={styles.bansLabelEnemy}>ENEMY BANS</Text>
+            <Text style={styles.bansLabelEnemy}>ENEMY TEAM BANS</Text>
             <View style={styles.bansSlotsRow}>
-              {enemyBans.map((champId, idx) => (
-                <View
-                  key={`enemy-ban-${idx}`}
-                  style={[
-                    styles.banSquare,
-                    champId > 0 && styles.banSquareFilled,
-                  ]}
-                >
-                  {champId > 0 ? (
-                    <>
-                      <CdnImage
-                        source={service.getChampionIconUrl(champId)}
-                        size={26}
-                        borderRadius={4}
-                        style={styles.banImageDimmed}
-                      />
-                      <View pointerEvents="none" style={styles.banOverlayIcon}>
-                        <Ban size={14} color={HEXTECH.crimson} />
-                      </View>
-                    </>
-                  ) : null}
-                </View>
-              ))}
+              {enemyBanSlots.map((slot) => {
+                const bannedChamp =
+                  slot.championId > 0 ? service.getChampion(slot.championId) : undefined;
+                return (
+                  <View
+                    key={`enemy-ban-${slot.slotIndex}`}
+                    testID={`enemy-ban-slot-${slot.slotIndex}`}
+                    accessibilityLabel={
+                      bannedChamp
+                        ? `${slot.bannerLabel} banned ${bannedChamp.name}`
+                        : `${slot.bannerLabel} ban slot`
+                    }
+                    style={styles.banSlotCol}
+                  >
+                    <View
+                      style={[
+                        styles.banSquare,
+                        slot.championId > 0 && styles.banSquareFilled,
+                        slot.isInProgress && styles.banSquareActive,
+                      ]}
+                    >
+                      {slot.championId > 0 ? (
+                        <>
+                          <CdnImage
+                            source={service.getChampionIconUrl(slot.championId)}
+                            size={38}
+                            borderRadius={6}
+                            alt={bannedChamp?.name ?? `Ban ${slot.championId}`}
+                          />
+                          <View pointerEvents="none" style={styles.banCornerBadge}>
+                            <Ban size={8} color="#FFFFFF" />
+                          </View>
+                        </>
+                      ) : (
+                        <Ban size={12} color={HEXTECH.border} />
+                      )}
+                    </View>
+                    <Text style={styles.banBannerLabel} numberOfLines={1}>
+                      {slot.bannerLabel}
+                    </Text>
+                  </View>
+                );
+              })}
             </View>
           </View>
         </View>
@@ -2157,46 +2264,54 @@ const styles = StyleSheet.create({
 
   // 5v5 Bans Header Strip
   bansStrip: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
+    flexDirection: "column",
     backgroundColor: TINT.cardGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: HEXTECH.border,
-    paddingHorizontal: 8,
-    paddingVertical: 7,
-    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 8,
   },
   bansSide: {
-    flex: 1,
-    gap: 4,
+    width: "100%",
+    gap: 5,
   },
   bansSideRight: {
-    alignItems: "flex-end",
+    alignItems: "flex-start",
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: "rgba(30, 45, 69, 0.7)",
   },
   bansLabelAlly: {
     color: HEXTECH.cyan,
-    fontSize: 9,
+    fontSize: 9.5,
     fontWeight: "800",
-    letterSpacing: 0.9,
+    letterSpacing: 1.1,
   },
   bansLabelEnemy: {
     color: HEXTECH.crimson,
-    fontSize: 9,
+    fontSize: 9.5,
     fontWeight: "800",
-    letterSpacing: 0.9,
+    letterSpacing: 1.1,
   },
   bansSlotsRow: {
     flexDirection: "row",
-    gap: 4,
+    justifyContent: "space-between",
+    gap: 6,
+    width: "100%",
+  },
+  banSlotCol: {
+    flex: 1,
+    alignItems: "center",
+    gap: 3,
   },
   banSquare: {
-    width: 26,
-    height: 26,
-    borderRadius: 4,
+    width: 40,
+    height: 40,
+    borderRadius: 7,
     backgroundColor: TINT.bgSlot,
-    borderWidth: 1,
+    borderWidth: 1.5,
     borderColor: HEXTECH.border,
     overflow: "hidden",
     position: "relative",
@@ -2206,22 +2321,35 @@ const styles = StyleSheet.create({
   banSquareFilled: {
     borderColor: HEXTECH.crimson,
   },
-  banImageDimmed: {
-    opacity: 0.45,
+  banSquareFilledAlly: {
+    borderColor: "rgba(10, 200, 185, 0.85)",
   },
-  banOverlayIcon: {
-    ...StyleSheet.absoluteFillObject,
+  banSquareActive: {
+    borderColor: HEXTECH.gold,
+  },
+  banCornerBadge: {
+    position: "absolute",
+    bottom: 1,
+    right: 1,
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: HEXTECH.crimson,
+    borderWidth: 1.2,
+    borderColor: HEXTECH.bg,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(232, 64, 87, 0.25)",
   },
-  bansDivider: {
-    width: 22,
-    height: 22,
-    borderRadius: RADIUS.pill,
-    backgroundColor: TINT.crimsonSoft,
-    alignItems: "center",
-    justifyContent: "center",
+  banBannerLabel: {
+    color: HEXTECH.textSecondary,
+    fontSize: 9.5,
+    fontWeight: "700",
+    maxWidth: 56,
+    textAlign: "center",
+  },
+  banBannerLabelSelf: {
+    color: HEXTECH.goldLight,
+    fontWeight: "800",
   },
 
   // Facing-Each-Other 5v5 Live Draft Board
@@ -2356,21 +2484,6 @@ const styles = StyleSheet.create({
     backgroundColor: TINT.bgSlot,
     alignItems: "center",
     justifyContent: "center",
-  },
-  hoverBadge: {
-    position: "absolute",
-    bottom: 0,
-    left: 0,
-    right: 0,
-    backgroundColor: "rgba(1, 10, 19, 0.85)",
-    paddingVertical: 1,
-    alignItems: "center",
-  },
-  hoverBadgeText: {
-    color: HEXTECH.amber,
-    fontSize: 7,
-    fontWeight: "900",
-    letterSpacing: 0.5,
   },
   teamCardInfo: {
     flex: 1,

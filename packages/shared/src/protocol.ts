@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type {
+  AvailableBotChampion,
   BlockedPlayer,
   ChampSelectSession,
   ChatConversation,
@@ -91,6 +92,44 @@ export interface RpcMethodMap {
   "lobby.create": {
     params: { queueId: number };
     result: LobbyState;
+  };
+  "lobby.createCustom": {
+    params: {
+      mode: "PRACTICETOOL" | "CLASSIC" | "ARAM";
+      mapId?: 11 | 12;
+      pickModeId?: 1 | 2 | 4 | 6;
+      teamSize?: number;
+      lobbyName?: string;
+    };
+    result: LobbyState;
+  };
+  "lobby.switchCustomTeam": {
+    params: Record<string, never> | undefined;
+    result: { ok: true };
+  };
+  "lobby.addCustomBot": {
+    params: {
+      championId: number;
+      botDifficulty: string;
+      teamId: "100" | "200";
+    };
+    result: { ok: true };
+  };
+  "lobby.removeCustomBot": {
+    params: {
+      botId: string;
+      championId?: number;
+      teamId?: "100" | "200";
+    };
+    result: { ok: true };
+  };
+  "lobby.getAvailableBots": {
+    params: Record<string, never> | undefined;
+    result: AvailableBotChampion[];
+  };
+  "lobby.startCustomChampSelect": {
+    params: Record<string, never> | undefined;
+    result: { ok: true };
   };
   "lobby.leave": {
     params: Record<string, never> | undefined;

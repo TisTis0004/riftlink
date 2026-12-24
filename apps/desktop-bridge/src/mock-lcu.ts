@@ -8,8 +8,10 @@ import * as path from "node:path";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  CUSTOM_GAME_QUEUE_ID,
   DEFAULT_CHAMPIONS,
   PRACTICE_TOOL_QUEUE_ID,
+  type AvailableBotChampion,
   type BlockedPlayer,
   type ChampSelectAction,
   type ChampSelectSession,
@@ -51,6 +53,7 @@ export interface MockLcuServerOptions {
   autoReplyDelayMs?: number;
   autoProgressTimers?: boolean;
   matchmakingPopDelayMs?: number;
+  strictPracticeToolSpectatorPolicy?: boolean;
 }
 
 export interface MockLcuStartResult extends LcuCredentials {
@@ -739,6 +742,7 @@ export class MockLcuServer {
   private readonly autoProgressTimers: boolean;
   private readonly matchmakingPopDelayMs: number;
   private readonly customLockfileDir?: string;
+  private readonly strictPracticeToolSpectatorPolicy: boolean;
 
   private server: https.Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -794,6 +798,9 @@ export class MockLcuServer {
     this.autoProgressTimers = options.autoProgressTimers ?? false;
     this.matchmakingPopDelayMs = options.matchmakingPopDelayMs ?? 4000;
     this.customLockfileDir = options.lockfileDir;
+    this.strictPracticeToolSpectatorPolicy = Boolean(
+      options.strictPracticeToolSpectatorPolicy
+    );
 
     this.summoner = {
       summonerId: 1001,
@@ -2053,6 +2060,31 @@ export class MockLcuServer {
   }
 
   private createPracticeToolLobbyInternal(): LobbyState {
+    return this.createCustomLobbyInternal({
+      gameMode: "PRACTICETOOL",
+      mapId: 11,
+      teamSize: 5,
+      lobbyName: "Practice Tool",
+      queueId: PRACTICE_TOOL_QUEUE_ID,
+    });
+  }
+
+  private createCustomLobbyInternal(opts: {
+    gameMode?: string;
+    mapId?: number;
+    teamSize?: number;
+    lobbyName?: string;
+    queueId?: number;
+    gameMutator?: string;
+  }): LobbyState {
+    const mode = (opts.gameMode || "CLASSIC").toUpperCase();
+    const isPractice = mode === "PRACTICETOOL";
+    const mapId = opts.mapId ?? (mode === "ARAM" ? 12 : 11);
+    const teamSize = Math.min(5, Math.max(1, opts.teamSize ?? 5));
+    const queueId =
+      opts.queueId ??
+      (isPractice ? PRACTICE_TOOL_QUEUE_ID : CUSTOM_GAME_QUEUE_ID);
+
     const localMember: LobbyMember = {
       summonerId: this.summoner.summonerId,
       puuid: this.summoner.puuid,
@@ -2062,6 +2094,7 @@ export class MockLcuServer {
       summonerIconId: this.summoner.profileIconId,
       summonerLevel: this.summoner.summonerLevel,
       isLeader: true,
+      teamId: 100,
       ready: true,
       allowedInviteOthers: true,
       allowedKickOthers: true,
@@ -2073,12 +2106,19 @@ export class MockLcuServer {
     const lobby: LobbyState = {
       partyId: `party-${crypto.randomUUID()}`,
       gameConfig: {
-        queueId: PRACTICE_TOOL_QUEUE_ID,
-        mapId: 11,
-        gameMode: "PRACTICETOOL",
+        queueId,
+        mapId,
+        gameMode: mode,
         showPositionSelector: false,
         isCustom: true,
-        maxLobbySize: 1,
+        maxLobbySize: teamSize * 2,
+        teamSize,
+        customLobbyName:
+          opts.lobbyName || (isPractice ? "Practice Tool" : "Custom Game"),
+        gameMutator: opts.gameMutator ?? "",
+        customTeam100: [localMember],
+        customTeam200: [],
+        customSpectators: [],
       },
       localMember,
       members: [localMember],
@@ -2402,14 +2442,48 @@ export class MockLcuServer {
                 queueId?: number;
                 isCustom?: boolean;
                 customGameLobby?: {
-                  configuration?: { gameMode?: string };
+                  lobbyName?: string;
+                  configuration?: {
+                    gameMode?: string;
+                    mapId?: number;
+                    teamSize?: number;
+                    spectatorPolicy?: string;
+                    mutators?: { id?: number };
+                  };
                 };
               }
             | undefined) ?? {};
-        const customMode =
-          payload.customGameLobby?.configuration?.gameMode?.toUpperCase();
-        if (payload.isCustom || customMode === "PRACTICETOOL" || payload.queueId === PRACTICE_TOOL_QUEUE_ID) {
-          const created = this.createPracticeToolLobbyInternal();
+        const customCfg = payload.customGameLobby?.configuration;
+        const customMode = customCfg?.gameMode?.toUpperCase();
+
+        if (
+          this.strictPracticeToolSpectatorPolicy &&
+          customMode === "PRACTICETOOL" &&
+          customCfg?.spectatorPolicy === "AllAllowed"
+        ) {
+          this.sendError(res, 400, "INVALID_LOBBY");
+          return;
+        }
+
+        if (
+          payload.isCustom ||
+          customMode === "PRACTICETOOL" ||
+          payload.queueId === PRACTICE_TOOL_QUEUE_ID ||
+          payload.queueId === 3140
+        ) {
+          const isPractice =
+            customMode === "PRACTICETOOL" ||
+            payload.queueId === PRACTICE_TOOL_QUEUE_ID ||
+            payload.queueId === 3140;
+          const created = isPractice
+            ? this.createPracticeToolLobbyInternal()
+            : this.createCustomLobbyInternal({
+                gameMode: customMode || "CLASSIC",
+                mapId: customCfg?.mapId,
+                teamSize: customCfg?.teamSize,
+                lobbyName: payload.customGameLobby?.lobbyName,
+                queueId: CUSTOM_GAME_QUEUE_ID,
+              });
           this.sendJson(res, 200, created);
           return;
         }
@@ -2421,6 +2495,157 @@ export class MockLcuServer {
       }
 
       if (
+        method === "GET" &&
+        pathname === "/lol-lobby/v2/lobby/custom/available-bots"
+      ) {
+        const bots: AvailableBotChampion[] = DEFAULT_CHAMPIONS.slice(0, 20).map(
+          (champ) => ({
+            id: champ.id,
+            name: champ.name,
+            botDifficulties: ["INTRO", "EASY", "MEDIUM"],
+          })
+        );
+        this.sendJson(res, 200, bots);
+        return;
+      }
+
+      if (
+        method === "POST" &&
+        pathname === "/lol-lobby/v1/lobby/custom/switch-teams"
+      ) {
+        if (!this.lobby || !this.lobby.gameConfig.isCustom) {
+          this.sendError(res, 404, "Not in a custom lobby");
+          return;
+        }
+        const team100 = [...(this.lobby.gameConfig.customTeam100 ?? [])];
+        const team200 = [...(this.lobby.gameConfig.customTeam200 ?? [])];
+        const cap = this.lobby.gameConfig.teamSize ?? 5;
+        const inTeam100Idx = team100.findIndex(
+          (m) => m.summonerId === this.summoner.summonerId && !m.isBot
+        );
+        const inTeam200Idx = team200.findIndex(
+          (m) => m.summonerId === this.summoner.summonerId && !m.isBot
+        );
+
+        if (inTeam100Idx >= 0 && team200.length < cap) {
+          const [moved] = team100.splice(inTeam100Idx, 1);
+          moved.teamId = 200;
+          team200.push(moved);
+          this.lobby.localMember.teamId = 200;
+        } else if (inTeam200Idx >= 0 && team100.length < cap) {
+          const [moved] = team200.splice(inTeam200Idx, 1);
+          moved.teamId = 100;
+          team100.push(moved);
+          this.lobby.localMember.teamId = 100;
+        }
+
+        this.lobby.gameConfig.customTeam100 = team100;
+        this.lobby.gameConfig.customTeam200 = team200;
+        this.lobby.members = [...team100, ...team200];
+        this.broadcastEvent("/lol-lobby/v2/lobby", "Update", this.lobby);
+        this.sendJson(res, 204);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/lol-lobby/v1/lobby/custom/bots") {
+        if (!this.lobby || !this.lobby.gameConfig.isCustom) {
+          this.sendError(res, 404, "Not in a custom lobby");
+          return;
+        }
+        const payload =
+          (body as {
+            championId?: number;
+            botDifficulty?: string;
+            teamId?: string | number;
+          }) ?? {};
+        const champId = Number(payload.championId) || 103;
+        const teamNum: 100 | 200 =
+          String(payload.teamId) === "200" ? 200 : 100;
+        const difficulty = (payload.botDifficulty || "MEDIUM").toUpperCase();
+        const cap = this.lobby.gameConfig.teamSize ?? 5;
+
+        const team100 = [...(this.lobby.gameConfig.customTeam100 ?? [])];
+        const team200 = [...(this.lobby.gameConfig.customTeam200 ?? [])];
+        const targetTeam = teamNum === 200 ? team200 : team100;
+
+        if (targetTeam.length >= cap) {
+          this.sendError(res, 400, "Team is full");
+          return;
+        }
+
+        const champ = CHAMPIONS_BY_ID.get(champId);
+        const champKey = champ?.key ?? `Champ${champId}`;
+        const champName = champ?.name ?? `Champion ${champId}`;
+        const botId = `bot_${champKey}_${teamNum}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const botMember: LobbyMember = {
+          summonerId: -Math.floor(Math.random() * 900_000 + 1000),
+          puuid: `bot-puuid-${botId}`,
+          summonerName: `${champName} Bot`,
+          gameName: `${champName} Bot`,
+          summonerIconId: 0,
+          summonerLevel: 30,
+          isLeader: false,
+          isBot: true,
+          teamId: teamNum,
+          botChampionId: champId,
+          botDifficulty: difficulty,
+          botId,
+          summonerInternalName: botId,
+          ready: true,
+          allowedInviteOthers: false,
+          allowedKickOthers: false,
+          allowedStartActivity: false,
+          firstPositionPreference: "UNSELECTED",
+          secondPositionPreference: "UNSELECTED",
+        };
+
+        targetTeam.push(botMember);
+        this.lobby.gameConfig.customTeam100 = team100;
+        this.lobby.gameConfig.customTeam200 = team200;
+        this.lobby.members = [...team100, ...team200];
+        this.broadcastEvent("/lol-lobby/v2/lobby", "Update", this.lobby);
+        this.sendJson(res, 204);
+        return;
+      }
+
+      const removeBotMatch =
+        /^\/lol-lobby\/v1\/lobby\/custom\/bots\/([^/]+)$/.exec(pathname);
+      if (method === "DELETE" && removeBotMatch) {
+        if (!this.lobby || !this.lobby.gameConfig.isCustom) {
+          this.sendError(res, 404, "Not in a custom lobby");
+          return;
+        }
+        const targetBotId = decodeURIComponent(removeBotMatch[1]);
+        const filterOut = (list: LobbyMember[]) =>
+          list.filter(
+            (m) =>
+              !(
+                m.isBot &&
+                (m.botId === targetBotId ||
+                  m.summonerInternalName === targetBotId ||
+                  m.summonerName === targetBotId)
+              )
+          );
+        const prev100 = this.lobby.gameConfig.customTeam100 ?? [];
+        const prev200 = this.lobby.gameConfig.customTeam200 ?? [];
+        const next100 = filterOut(prev100);
+        const next200 = filterOut(prev200);
+        if (
+          next100.length === prev100.length &&
+          next200.length === prev200.length
+        ) {
+          this.sendError(res, 404, `Bot ${targetBotId} not found`);
+          return;
+        }
+        this.lobby.gameConfig.customTeam100 = next100;
+        this.lobby.gameConfig.customTeam200 = next200;
+        this.lobby.members = [...next100, ...next200];
+        this.broadcastEvent("/lol-lobby/v2/lobby", "Update", this.lobby);
+        this.sendJson(res, 204);
+        return;
+      }
+
+      if (
         method === "POST" &&
         pathname === "/lol-lobby/v1/lobby/custom/start-champ-select"
       ) {
@@ -2428,7 +2653,10 @@ export class MockLcuServer {
           this.sendError(res, 404, "Not in a lobby");
           return;
         }
-        this.enterChampSelect({ aram: false });
+        const isAram =
+          this.lobby.gameConfig.gameMode.toUpperCase() === "ARAM" ||
+          this.lobby.gameConfig.mapId === 12;
+        this.enterChampSelect({ aram: isAram });
         this.sendJson(res, 204);
         return;
       }

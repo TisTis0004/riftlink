@@ -3,9 +3,11 @@ import * as http from "node:http";
 import * as https from "node:https";
 import WebSocket from "ws";
 import {
+  CUSTOM_GAME_QUEUE_ID,
   EMOTE_WHEEL_SLOTS,
   PRACTICE_TOOL_QUEUE_ID,
   filterAndNormalizeQueues,
+  type AvailableBotChampion,
   type BlockedPlayer,
   type BridgeSettings,
   type ChampSelectSession,
@@ -51,6 +53,14 @@ export interface ChampSelectSelectionPatch {
   spell2Id?: number;
   selectedSkinId?: number;
   wardSkinId?: number;
+}
+
+export interface CreateCustomLobbyOptions {
+  mode?: "PRACTICETOOL" | "CLASSIC" | "ARAM";
+  mapId?: 11 | 12;
+  pickModeId?: 1 | 2 | 4 | 6;
+  teamSize?: number;
+  lobbyName?: string;
 }
 
 export interface ChampSelectReportPayload {
@@ -758,30 +768,292 @@ export class LcuClient extends EventEmitter {
     return this.request<LobbyState>("GET", "/lol-lobby/v2/lobby");
   }
 
-  createPracticeToolLobby(): Promise<LobbyState> {
-    return this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", {
-      customGameLobby: {
-        configuration: {
-          gameMode: "PRACTICETOOL",
-          gameMutator: "",
-          gameServerRegion: "",
-          mapId: 11,
-          mutators: { id: 1 },
-          spectatorPolicy: "AllAllowed",
-          teamSize: 5,
+  async createPracticeToolLobby(): Promise<LobbyState> {
+    // Clear any pre-existing lobby so LCU never rejects with INVALID_LOBBY
+    await this.leaveLobby().catch(() => {});
+
+    const strategies: unknown[] = [
+      {
+        customGameLobby: {
+          configuration: {
+            gameMode: "PRACTICETOOL",
+            gameMutator: "",
+            gameServerRegion: "",
+            mapId: 11,
+            mutators: { id: 1 },
+            spectatorPolicy: "NotAllowed",
+            teamSize: 5,
+          },
+          lobbyName: "Practice Tool",
+          lobbyPassword: null,
         },
-        lobbyName: "Practice Tool",
-        lobbyPassword: "",
+        isCustom: true,
       },
-      isCustom: true,
-    });
+      {
+        customGameLobby: {
+          configuration: {
+            gameMode: "PRACTICETOOL",
+            gameMutator: "",
+            gameServerRegion: "",
+            mapId: 11,
+            mutators: { id: 1 },
+            spectatorPolicy: "NotAllowed",
+            teamSize: 1,
+          },
+          lobbyName: "Practice Tool",
+          lobbyPassword: "",
+        },
+        isCustom: true,
+      },
+      { queueId: 3140 },
+    ];
+
+    let lastError: unknown;
+    for (const payload of strategies) {
+      try {
+        return await this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", payload);
+      } catch (err) {
+        lastError = err;
+        if (!(err instanceof LcuHttpError)) {
+          throw err;
+        }
+      }
+    }
+    throw lastError ?? new Error("Unable to create Practice Tool lobby");
   }
 
-  createLobby(queueId: number): Promise<LobbyState> {
+  async createCustomGameLobby(
+    options: CreateCustomLobbyOptions = {}
+  ): Promise<LobbyState> {
+    if (options.mode === "PRACTICETOOL") {
+      return this.createPracticeToolLobby();
+    }
+
+    await this.leaveLobby().catch(() => {});
+
+    const isAram = options.mode === "ARAM" || options.mapId === 12;
+    const mapId = isAram ? 12 : 11;
+    const gameMode = isAram ? "ARAM" : "CLASSIC";
+    const mutatorId = options.pickModeId ?? (isAram ? 4 : 1);
+    const teamSize = Math.min(5, Math.max(1, options.teamSize ?? 5));
+    const lobbyName =
+      options.lobbyName?.trim() ||
+      (isAram ? "Howling Abyss Custom" : "Custom Game");
+
+    const strategies: unknown[] = [
+      {
+        customGameLobby: {
+          configuration: {
+            gameMode,
+            gameMutator: "",
+            gameServerRegion: "",
+            mapId,
+            mutators: { id: mutatorId },
+            spectatorPolicy: "AllAllowed",
+            teamSize,
+          },
+          lobbyName,
+          lobbyPassword: null,
+        },
+        isCustom: true,
+      },
+      {
+        customGameLobby: {
+          configuration: {
+            gameMode,
+            gameMutator: "",
+            gameServerRegion: "",
+            mapId,
+            mutators: { id: mutatorId },
+            spectatorPolicy: "NotAllowed",
+            teamSize,
+          },
+          lobbyName,
+          lobbyPassword: "",
+        },
+        isCustom: true,
+      },
+    ];
+
+    let lastError: unknown;
+    for (const payload of strategies) {
+      try {
+        return await this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", payload);
+      } catch (err) {
+        lastError = err;
+        if (!(err instanceof LcuHttpError)) {
+          throw err;
+        }
+      }
+    }
+    throw lastError ?? new Error("Unable to create Custom Game lobby");
+  }
+
+  async createLobby(queueId: number): Promise<LobbyState> {
     if (queueId === PRACTICE_TOOL_QUEUE_ID) {
       return this.createPracticeToolLobby();
     }
-    return this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", { queueId });
+    if (queueId === CUSTOM_GAME_QUEUE_ID) {
+      return this.createCustomGameLobby({
+        mode: "CLASSIC",
+        mapId: 11,
+        pickModeId: 1,
+        teamSize: 5,
+      });
+    }
+    try {
+      return await this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", {
+        queueId,
+      });
+    } catch (err) {
+      if (err instanceof LcuHttpError && (err.status === 400 || err.status === 409)) {
+        await this.leaveLobby().catch(() => {});
+        return this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", {
+          queueId,
+        });
+      }
+      throw err;
+    }
+  }
+
+  async switchCustomTeam(): Promise<void> {
+    await this.request<void>("POST", "/lol-lobby/v1/lobby/custom/switch-teams");
+  }
+
+  async getAvailableCustomBots(): Promise<AvailableBotChampion[]> {
+    try {
+      const raw = await this.request<unknown>(
+        "GET",
+        "/lol-lobby/v2/lobby/custom/available-bots"
+      );
+      if (!Array.isArray(raw)) return [];
+      const bots: AvailableBotChampion[] = [];
+      for (const item of raw) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const id = Number(rec.id);
+        if (!Number.isInteger(id) || id <= 0) continue;
+        const name =
+          typeof rec.name === "string" && rec.name.trim().length > 0
+            ? rec.name.trim()
+            : `Champion #${id}`;
+        const botDifficulties = Array.isArray(rec.botDifficulties)
+          ? rec.botDifficulties.filter((d): d is string => typeof d === "string")
+          : undefined;
+        bots.push({
+          id,
+          name,
+          ...(botDifficulties && botDifficulties.length > 0
+            ? { botDifficulties }
+            : {}),
+        });
+      }
+      return bots;
+    } catch (err) {
+      if (err instanceof LcuHttpError && err.status === 404) {
+        return [];
+      }
+      throw err;
+    }
+  }
+
+  async addCustomBot(
+    championId: number,
+    botDifficulty: string,
+    teamId: "100" | "200"
+  ): Promise<void> {
+    const normalizedTeam: "100" | "200" = teamId === "200" ? "200" : "100";
+    const requestedDiff = (botDifficulty || "MEDIUM").trim().toUpperCase();
+    const candidates = Array.from(
+      new Set([requestedDiff, "MEDIUM", "EASY", "INTRO"])
+    );
+
+    let lastError: unknown;
+    for (const diff of candidates) {
+      try {
+        await this.request<void>("POST", "/lol-lobby/v1/lobby/custom/bots", {
+          championId,
+          botDifficulty: diff,
+          teamId: normalizedTeam,
+        });
+        return;
+      } catch (err) {
+        lastError = err;
+        if (!(err instanceof LcuHttpError)) {
+          throw err;
+        }
+      }
+    }
+    throw lastError ?? new Error("Unable to add bot to custom lobby");
+  }
+
+  async removeCustomBot(
+    botId: string,
+    championId?: number,
+    teamId?: "100" | "200"
+  ): Promise<void> {
+    const candidates = new Set<string>();
+    const lobby = await this.getLobby().catch(() => null);
+
+    if (lobby) {
+      const pool = [
+        ...(lobby.gameConfig.customTeam100 ?? []),
+        ...(lobby.gameConfig.customTeam200 ?? []),
+        ...(lobby.members ?? []),
+      ];
+      const matched = pool.find((member) => {
+        if (!member?.isBot) return false;
+        if (
+          botId &&
+          (member.botId === botId ||
+            member.summonerInternalName === botId ||
+            member.summonerName === botId)
+        ) {
+          return true;
+        }
+        if (
+          typeof championId === "number" &&
+          championId > 0 &&
+          member.botChampionId === championId &&
+          (!teamId || String(member.teamId ?? "") === teamId)
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (matched) {
+        if (matched.botId) candidates.add(matched.botId);
+        if (matched.summonerInternalName) {
+          candidates.add(matched.summonerInternalName);
+        }
+        if (matched.summonerName) candidates.add(matched.summonerName);
+      }
+    }
+
+    if (botId && botId.trim().length > 0) {
+      candidates.add(botId.trim());
+    }
+
+    if (candidates.size === 0) {
+      throw new Error("Bot identifier is required to remove bot");
+    }
+
+    let lastError: unknown;
+    for (const candidate of candidates) {
+      try {
+        await this.request<void>(
+          "DELETE",
+          `/lol-lobby/v1/lobby/custom/bots/${encodeURIComponent(candidate)}`
+        );
+        return;
+      } catch (err) {
+        lastError = err;
+        if (!(err instanceof LcuHttpError)) {
+          throw err;
+        }
+      }
+    }
+    throw lastError ?? new Error("Unable to remove bot from custom lobby");
   }
 
   async leaveLobby(): Promise<void> {

@@ -1060,4 +1060,122 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("creates Practice Tool (spectatorPolicy NotAllowed) & Custom 5v5 lobbies, manages teams & AI bots, and launches Champ Select", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "riftlink-custom-"));
+    const lockfilePath = path.join(tmpDir, "lockfile");
+    const strictMock = new MockLcuServer({
+      strictPracticeToolSpectatorPolicy: true,
+    });
+    const started = await strictMock.start();
+    fs.writeFileSync(
+      lockfilePath,
+      `LeagueClient:${started.pid}:${started.port}:${started.password}:https`,
+      "utf8"
+    );
+
+    bridge = new DesktopBridge({
+      bridgeName: "CustomLobbyPC",
+      lanPort: 0,
+      mockLcu: false,
+      disableConfigPersistence: true,
+      enableTunnel: false,
+      customLockfilePath: lockfilePath,
+    });
+
+    try {
+      await bridge.start();
+      await vi.waitFor(() => {
+        expect(bridge!.getStatus().lcuConnected).toBe(true);
+      });
+
+      const mobile = await SimulatedMobileClient.connectViaLan(
+        `ws://127.0.0.1:${bridge.getLanPort()}/ws`,
+        bridge.getSessionCredentials().secretKeyBase64Url
+      );
+      openMobiles.push(mobile);
+      await mobile.authenticate("custom-dev-1", "Pixel 9");
+
+      // 1. Practice Tool succeeds even under strict LCU spectatorPolicy enforcement
+      const ptLobby = await mobile.rpc<{
+        gameConfig: { isCustom: boolean; gameMode: string };
+      }>("lobby.create", { queueId: -1 }, "custom-dev-1");
+      expect(ptLobby.gameConfig.isCustom).toBe(true);
+      expect(ptLobby.gameConfig.gameMode).toBe("PRACTICETOOL");
+
+      // 2. Create Custom 5v5 Classic lobby
+      const customLobby = await mobile.rpc<{
+        gameConfig: {
+          isCustom: boolean;
+          gameMode: string;
+          customTeam100?: Array<{ summonerId: number; isBot?: boolean }>;
+          customTeam200?: Array<{ summonerId: number; isBot?: boolean }>;
+        };
+      }>(
+        "lobby.createCustom",
+        { mode: "CLASSIC", mapId: 11, pickModeId: 1, teamSize: 5 },
+        "custom-dev-1"
+      );
+      expect(customLobby.gameConfig.isCustom).toBe(true);
+      expect(customLobby.gameConfig.gameMode).toBe("CLASSIC");
+      expect(customLobby.gameConfig.customTeam100?.length).toBe(1);
+
+      // 3. Fetch available bots
+      const availBots = await mobile.rpc<Array<{ id: number; name: string }>>(
+        "lobby.getAvailableBots",
+        undefined,
+        "custom-dev-1"
+      );
+      expect(availBots.length).toBeGreaterThanOrEqual(5);
+
+      // 4. Add AI bot to Red Team (200) & switch local player to Red Team
+      await mobile.rpc(
+        "lobby.addCustomBot",
+        { championId: 103, botDifficulty: "MEDIUM", teamId: "200" },
+        "custom-dev-1"
+      );
+      await mobile.rpc("lobby.switchCustomTeam", undefined, "custom-dev-1");
+
+      const snapWithBot = await mobile.rpc<FullStateSnapshot>(
+        "sync.fullState",
+        undefined,
+        "custom-dev-1"
+      );
+      const redTeam = snapWithBot.lobby?.gameConfig.customTeam200 ?? [];
+      expect(redTeam.some((m) => m.isBot && m.botChampionId === 103)).toBe(true);
+      expect(snapWithBot.lobby?.localMember.teamId).toBe(200);
+
+      // 5. Remove the AI bot cleanly
+      const botEntry = redTeam.find((m) => m.isBot && m.botChampionId === 103)!;
+      await mobile.rpc(
+        "lobby.removeCustomBot",
+        { botId: botEntry.botId ?? "", championId: 103, teamId: "200" },
+        "custom-dev-1"
+      );
+
+      const snapAfterRemove = await mobile.rpc<FullStateSnapshot>(
+        "sync.fullState",
+        undefined,
+        "custom-dev-1"
+      );
+      expect(
+        (snapAfterRemove.lobby?.gameConfig.customTeam200 ?? []).some(
+          (m) => m.isBot
+        )
+      ).toBe(false);
+
+      // 6. Launch Custom Game into Champion Select
+      const csEvent = mobile.waitForMessage(
+        (m) =>
+          m.kind === "lcu.event" &&
+          m.event.uri === "/lol-gameflow/v1/gameflow-phase" &&
+          m.event.data === "ChampSelect"
+      );
+      await mobile.rpc("lobby.startCustomChampSelect", undefined, "custom-dev-1");
+      await csEvent;
+    } finally {
+      await strictMock.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
