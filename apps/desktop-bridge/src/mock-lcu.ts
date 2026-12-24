@@ -2425,6 +2425,39 @@ export class MockLcuServer {
         return;
       }
 
+      if (
+        method === "GET" &&
+        (pathname === "/lol-game-queues/v1/custom" ||
+          pathname === "/lol-game-queues/v1/custom-non-default")
+      ) {
+        this.sendJson(res, 200, {
+          subcategories: [
+            {
+              gameMode: "PRACTICETOOL",
+              mapId: 11,
+              numPlayersPerTeam: 5,
+              spectatorPolicies: ["NotAllowed"],
+              mutators: [{ id: 1 }],
+            },
+            {
+              gameMode: "CLASSIC",
+              mapId: 11,
+              numPlayersPerTeam: 5,
+              spectatorPolicies: ["AllAllowed", "NotAllowed"],
+              mutators: [{ id: 1 }, { id: 2 }, { id: 6 }],
+            },
+            {
+              gameMode: "ARAM",
+              mapId: 12,
+              numPlayersPerTeam: 5,
+              spectatorPolicies: ["AllAllowed", "NotAllowed"],
+              mutators: [{ id: 4 }],
+            },
+          ],
+        });
+        return;
+      }
+
       // ---- Lobby ----
       if (method === "GET" && pathname === "/lol-lobby/v2/lobby") {
         if (!this.lobby) {
@@ -3737,6 +3770,15 @@ export class MockLcuServer {
         return;
       }
 
+      const recPosMatch =
+        /^\/lol-perks\/v1\/recommended-pages-position\/champion\/(\d+)$/.exec(
+          pathname
+        );
+      if (method === "GET" && recPosMatch) {
+        this.sendJson(res, 200, ["MIDDLE", "TOP"]);
+        return;
+      }
+
       const recRunesMatch =
         /^\/lol-perks\/v1\/recommended-pages\/champion\/(\d+)\/position\/([^/]+)\/map\/(\d+)$/.exec(
           pathname
@@ -3745,7 +3787,27 @@ export class MockLcuServer {
         const champId = Number.parseInt(recRunesMatch[1], 10);
         const position = decodeURIComponent(recRunesMatch[2]);
         const recommended = buildRecommendedRunes(champId, position);
-        this.sendJson(res, 200, recommended);
+        // Emit authentic real-LCU LolPerksPerkUIRecommendedPage object shape
+        const lcuUiPages = recommended.map((page) => ({
+          position: page.position,
+          isDefaultPosition: Boolean(page.isDefaultPosition),
+          primaryPerkStyleId: page.primaryPerkStyleId,
+          secondaryPerkStyleId: page.secondaryPerkStyleId,
+          primaryRecommendationAttribute: page.title ?? "Recommended",
+          recommendationId: page.recommendationId,
+          summonerSpellIds: [4, 14],
+          keystone: {
+            id: page.keystoneId,
+            name: page.title?.split(" ").slice(1, 3).join(" ") || "Keystone",
+            iconPath: "",
+          },
+          perks: page.perks.map((perkId) => ({
+            id: perkId,
+            name: `Perk ${perkId}`,
+            iconPath: "",
+          })),
+        }));
+        this.sendJson(res, 200, lcuUiPages);
         return;
       }
 

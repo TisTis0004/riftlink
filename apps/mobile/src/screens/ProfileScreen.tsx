@@ -13,7 +13,6 @@ import {
   ChevronRight,
   Clock,
   Play,
-  RefreshCw,
   Shield,
   Swords,
 } from "lucide-react";
@@ -287,13 +286,11 @@ export function ProfileScreen(): React.JSX.Element {
   const selectedMatchDetail = useRiftStore((s) => s.selectedMatchDetail);
   const loadingMatchDetail = useRiftStore((s) => s.loadingMatchDetail);
   const setActiveTab = useRiftStore((s) => s.setActiveTab);
-  const resyncFullState = useRiftStore((s) => s.resyncFullState);
   const loadMatchDetails = useRiftStore((s) => s.loadMatchDetails);
   const clearMatchDetails = useRiftStore((s) => s.clearMatchDetails);
 
   const service = useAssetsStore((s) => s.service);
 
-  const [refreshing, setRefreshing] = useState(false);
   const [activeGameId, setActiveGameId] = useState<number | null>(null);
 
   const recentGames = useMemo(
@@ -381,15 +378,6 @@ export function ProfileScreen(): React.JSX.Element {
       topChampions,
     };
   }, [recentGames, summoner]);
-
-  const handleRefresh = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      await resyncFullState();
-    } finally {
-      setRefreshing(false);
-    }
-  }, [resyncFullState]);
 
   const handleOpenMatch = useCallback(
     (gameId: number) => {
@@ -805,42 +793,14 @@ export function ProfileScreen(): React.JSX.Element {
                   )}
                 </View>
               </View>
-
-              <Pressable
-                onPress={() => void handleRefresh()}
-                disabled={refreshing}
-                style={({ pressed }: { pressed: boolean }) => [
-                  styles.refreshBtn,
-                  pressed && styles.pressedOpacity,
-                ]}
-                testID="profile-refresh-btn"
-                accessibilityRole="button"
-                accessibilityLabel="Refresh summoner profile"
-              >
-                {refreshing ? (
-                  <ActivityIndicator size="small" color={HEXTECH.gold} />
-                ) : (
-                  <RefreshCw size={17} color={HEXTECH.gold} />
-                )}
-              </Pressable>
             </View>
           ) : (
             <View style={styles.emptySummonerState}>
               <Shield size={28} color={HEXTECH.textMuted} />
               <Text style={styles.emptyTitle}>Waiting for Summoner Profile</Text>
               <Text style={styles.emptySubtitle}>
-                Open League of Legends on your PC to sync your profile and match history.
+                Open League of Legends on your PC, then tap Sync in the top bar to load your profile and match history.
               </Text>
-              <Pressable
-                onPress={() => void handleRefresh()}
-                style={({ pressed }: { pressed: boolean }) => [
-                  styles.emptyRefreshBtn,
-                  pressed && styles.pressedOpacity,
-                ]}
-              >
-                <RefreshCw size={16} color={HEXTECH.bg} />
-                <Text style={styles.emptyRefreshText}>Refresh</Text>
-              </Pressable>
             </View>
           )}
         </View>

@@ -132,11 +132,19 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       expect(useRiftStore.getState().summoner?.gameName).toBe("HextechPilot");
 
       // =========================================================================
-      // 2. PROFILE AS MAIN HOME + PLAY SHORTCUT + OP.GG ANALYTICS & BREAKDOWN
+      // 2. PROFILE AS MAIN HOME + TOP SYNC HIGHLIGHT + PLAY SHORTCUT + OP.GG ANALYTICS
       // =========================================================================
       await waitFor(() => {
         expect(screen.getByTestId("profile-screen")).toBeTruthy();
         expect(screen.getByTestId("profile-play-shortcut-btn")).toBeTruthy();
+      });
+
+      // Duplicate refresh button removed from Profile; top ConnectionBar Sync button is highlighted on connect
+      expect(screen.queryByTestId("profile-refresh-btn")).toBeNull();
+      expect(screen.getByTestId("connection-bar-sync-prompt")).toBeTruthy();
+      fireEvent.click(screen.getByTestId("connection-bar-resync-btn"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("connection-bar-sync-prompt")).toBeNull();
       });
 
       const profileEl = screen.getByTestId("profile-screen");

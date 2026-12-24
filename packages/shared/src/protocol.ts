@@ -243,11 +243,11 @@ export interface RpcMethodMap {
   };
   "champSelect.lock": {
     params: { actionId: number; championId: number };
-    result: { ok: true };
+    result: { ok: true; session?: ChampSelectSession };
   };
   "champSelect.ban": {
     params: { actionId: number; championId: number; completed?: boolean };
-    result: { ok: true };
+    result: { ok: true; session?: ChampSelectSession };
   };
   "champSelect.declareIntent": {
     params: { championId: number };

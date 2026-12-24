@@ -492,6 +492,7 @@ export const CustomGameLobbyView: React.FC<CustomGameLobbyViewProps> = ({
               source={service.getGameModeCardArtUrl(
                 isPracticeTool ? "training" : isAramCustom ? "aram" : "sr"
               )}
+              fillContainer
               resizeMode="cover"
               style={styles.bannerArtImage}
             />
@@ -530,6 +531,7 @@ export const CustomGameLobbyView: React.FC<CustomGameLobbyViewProps> = ({
                 true
               )}
               size={44}
+              transparentBg
               resizeMode="contain"
               alt={isPracticeTool ? "Practice Tool crest" : "Custom Game crest"}
             />

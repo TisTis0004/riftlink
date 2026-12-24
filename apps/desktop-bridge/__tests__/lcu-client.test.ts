@@ -13,7 +13,12 @@ import type {
   WampEventPayload,
 } from "@riftlink/shared";
 import { discoverLcuCredentials } from "../src/discovery.js";
-import { LcuClient, LcuHttpError } from "../src/lcu-client.js";
+import {
+  LcuClient,
+  LcuHttpError,
+  normalizeRecommendedRunePagesPayload,
+  resolveLocalChampSelectAction,
+} from "../src/lcu-client.js";
 import { MockLcuServer } from "../src/mock-lcu.js";
 
 function createEventCollector(client: LcuClient) {
@@ -440,5 +445,62 @@ describe("LcuClient + MockLcuServer (self-signed HTTPS + WSS WAMP 1.0)", () => {
       wrongAuthClient.disconnect();
       await new Promise<void>((resolve) => earlyBootServer.close(() => resolve()));
     }
+  });
+
+  it("parses real-LCU LolPerksPerkUIRecommendedPage perk objects & resolves active turn group actions without isInProgress", async () => {
+    const realLcuPayload = [
+      {
+        position: "TOP",
+        isDefaultPosition: true,
+        primaryPerkStyleId: 8000,
+        secondaryPerkStyleId: 8400,
+        primaryRecommendationAttribute: "Sustained Damage",
+        summonerSpellIds: [4, 12],
+        keystone: {
+          id: 8010,
+          name: "Conqueror",
+          iconPath: "/lol-game-data/assets/v1/perk-images/Styles/Precision/Conqueror/Conqueror.png",
+        },
+        perks: [
+          { id: 8010, name: "Conqueror", iconPath: "/lol-game-data/assets/v1/perk-images/Styles/Precision/Conqueror/Conqueror.png" },
+          { id: 9111, name: "Triumph", iconPath: "/lol-game-data/assets/v1/perk-images/Styles/Precision/Triumph.png" },
+          { id: 9104, name: "Legend: Alacrity", iconPath: "/lol-game-data/assets/v1/perk-images/Styles/Precision/LegendAlacrity/LegendAlacrity.png" },
+          { id: 8299, name: "Last Stand", iconPath: "/lol-game-data/assets/v1/perk-images/Styles/Sorcery/LastStand/LastStand.png" },
+          { id: 8444, name: "Second Wind", iconPath: "/lol-game-data/assets/v1/perk-images/Styles/Resolve/SecondWind/SecondWind.png" },
+          { id: 8451, name: "Overgrowth", iconPath: "/lol-game-data/assets/v1/perk-images/Styles/Resolve/Overgrowth/Overgrowth.png" },
+          { id: 5005, name: "Attack Speed", iconPath: "/lol-game-data/assets/v1/perk-images/StatMods/StatModsAttackSpeedIcon.png" },
+          { id: 5008, name: "Adaptive Force", iconPath: "/lol-game-data/assets/v1/perk-images/StatMods/StatModsAdaptiveForceIcon.png" },
+          { id: 5011, name: "Health Scaling", iconPath: "/lol-game-data/assets/v1/perk-images/StatMods/StatModsHealthPlusIcon.png" },
+        ],
+      },
+    ];
+
+    const normalized = normalizeRecommendedRunePagesPayload(realLcuPayload, "top");
+    expect(normalized).toHaveLength(1);
+    expect(normalized[0].keystoneId).toBe(8010);
+    expect(normalized[0].keystoneName).toBe("Conqueror");
+    expect(normalized[0].title).toBe("Conqueror • Sustained Damage");
+    expect(normalized[0].perks).toEqual([8010, 9111, 9104, 8299, 8444, 8451, 5005, 5008, 5011]);
+    expect(normalized[0].perkDetails).toHaveLength(9);
+    expect(normalized[0].summonerSpellIds).toEqual([4, 12]);
+
+    // Verify active turn group resolution even when LCU omits isInProgress on a simultaneous pick
+    const fakeSession = {
+      localPlayerCellId: 3,
+      timer: { phase: "BAN_PICK" },
+      actions: [
+        [
+          { id: 1, actorCellId: 0, championId: 238, completed: true, isAllyAction: true, isInProgress: false, type: "ban" },
+        ],
+        [
+          { id: 10, actorCellId: 2, championId: 64, completed: false, isAllyAction: true, isInProgress: true, type: "pick" },
+          { id: 11, actorCellId: 3, championId: 875, completed: false, isAllyAction: true, isInProgress: false, type: "pick" },
+        ],
+      ],
+    } as unknown as ChampSelectSession;
+
+    const resolved = resolveLocalChampSelectAction(fakeSession);
+    expect(resolved?.id).toBe(11);
+    expect(resolved?.type).toBe("pick");
   });
 });

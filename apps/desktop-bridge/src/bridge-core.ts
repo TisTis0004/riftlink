@@ -2004,8 +2004,14 @@ export class DesktopBridge extends EventEmitter {
         const lcu = this.requireLcu();
         const championId =
           params.championId !== undefined ? Number(params.championId) : undefined;
-        await lcu.completeChampSelectAction(Number(params.actionId), championId);
-        return { ok: true };
+        const session = await lcu.completeChampSelectAction(
+          Number(params.actionId),
+          championId
+        );
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
+        return { ok: true, ...(session ? { session } : {}) };
       }
 
       case "champSelect.ban": {
@@ -2014,10 +2020,13 @@ export class DesktopBridge extends EventEmitter {
         const championId = Number(params.championId);
         if (params.completed === false) {
           await lcu.hoverChampion(actionId, championId);
-        } else {
-          await lcu.completeChampSelectAction(actionId, championId);
+          return { ok: true };
         }
-        return { ok: true };
+        const session = await lcu.completeChampSelectAction(actionId, championId);
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
+        return { ok: true, ...(session ? { session } : {}) };
       }
 
       case "champSelect.declareIntent": {
@@ -2316,18 +2325,15 @@ export class DesktopBridge extends EventEmitter {
           ? params.selectedPerkIds.map((p) => Number(p))
           : [];
 
-        const pages = await lcu.getRunePages().catch(() => [] as RunePage[]);
-        const existingEditable = pages.find((p) => p.isEditable && p.current) ??
-          pages.find((p) => p.isEditable);
-
-        const saved = await lcu.saveRunePage({
-          ...(existingEditable ? { id: existingEditable.id } : {}),
+        const saved = await lcu.applyRecommendedRunePage({
           name,
           primaryStyleId: Number(params.primaryStyleId),
           subStyleId: Number(params.subStyleId),
           selectedPerkIds,
-          current: true,
         });
+        if (lcu.isRestOnly()) {
+          void this.pushFullSnapshotToPeers();
+        }
         return saved;
       }
 

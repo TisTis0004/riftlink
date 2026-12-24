@@ -20,8 +20,10 @@ import {
 import {
   STAT_SHARD_ROWS,
   applySecondaryRuneSelection,
+  resolveLcuAssetUrl,
   validateRunePageSelection,
   type RecommendedRunePage,
+  type ResolvedAssetUrl,
   type RunePage,
   type RuneTreeMetadata,
 } from "@riftlink/shared";
@@ -106,6 +108,7 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
   const currentRunePageId = useRiftStore((s) => s.currentRunePageId);
   const recommendedRunePages = useRiftStore((s) => s.recommendedRunePages);
   const fetchRecommendedRunes = useRiftStore((s) => s.fetchRecommendedRunes);
+  const applyRecommendedRunes = useRiftStore((s) => s.applyRecommendedRunes);
   const selectRunePage = useRiftStore((s) => s.selectRunePage);
   const saveRunePage = useRiftStore((s) => s.saveRunePage);
   const deleteRunePage = useRiftStore((s) => s.deleteRunePage);
@@ -275,13 +278,11 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
       if (equippingIndex !== null) return;
       setEquippingIndex(idx);
       try {
-        const saved = await saveRunePage({
-          id: editablePageId,
-          name: rec.title || "Recommended",
-          primaryStyleId: rec.primaryPerkStyleId,
-          subStyleId: rec.secondaryPerkStyleId,
-          selectedPerkIds: rec.perks,
-        });
+        const saved = await applyRecommendedRunes(
+          rec,
+          championId ?? 0,
+          championMeta?.name
+        );
         if (saved) {
           loadPageIntoEditor(saved);
         }
@@ -289,7 +290,7 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
         setEquippingIndex(null);
       }
     },
-    [equippingIndex, saveRunePage, editablePageId, loadPageIntoEditor]
+    [equippingIndex, applyRecommendedRunes, championId, championMeta?.name, loadPageIntoEditor]
   );
 
   const handleSelectExistingPage = useCallback(
@@ -570,12 +571,53 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
             </View>
           ) : (
             recommendedRunePages.map((rec, idx) => {
-              const keystoneId = rec.keystoneId || rec.perks[0] || 0;
+              const rawPerks = Array.isArray(rec.perks) ? rec.perks : [];
+              const normalizedPerks = rawPerks
+                .map((p) =>
+                  typeof p === "number"
+                    ? p
+                    : typeof p === "object" && p !== null && "id" in p
+                      ? Number((p as { id: unknown }).id)
+                      : Number(p)
+                )
+                .filter((n) => Number.isInteger(n) && n > 0);
+
+              const keystoneId = rec.keystoneId || normalizedPerks[0] || 0;
               const keystoneMeta = service.getRuneById(keystoneId);
               const primaryStyleMeta = stylesById.get(rec.primaryPerkStyleId);
               const secondaryStyleMeta = stylesById.get(rec.secondaryPerkStyleId);
               const accent = TREE_ACCENT_COLORS[rec.primaryPerkStyleId] ?? HEXTECH.gold;
               const isEquipping = equippingIndex === idx;
+
+              const resolvePerkSource = (
+                perkId: number,
+                isShard: boolean,
+                lcuIconPath?: string
+              ): ResolvedAssetUrl => {
+                const base = isShard
+                  ? service.getStatShardIconUrl(perkId)
+                  : service.getRuneIconUrl(perkId);
+                const resolvedLcu = lcuIconPath
+                  ? resolveLcuAssetUrl(lcuIconPath)
+                  : "";
+                if (resolvedLcu) {
+                  return {
+                    primary: resolvedLcu,
+                    secondary: base.primary,
+                    fallback: base.fallback,
+                  };
+                }
+                return base;
+              };
+
+              const keystoneSource = resolvePerkSource(
+                keystoneId,
+                false,
+                rec.keystoneIconPath ?? rec.perkDetails?.[0]?.iconPath
+              );
+              const displayTitle =
+                rec.title ||
+                `${rec.keystoneName ?? keystoneMeta?.name ?? "Recommended"} Build`;
 
               return (
                 <View
@@ -585,18 +627,18 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
                   <View style={styles.recHeader}>
                     <View style={[styles.keystoneRing, { borderColor: accent }]}>
                       <CdnImage
-                        source={service.getRuneIconUrl(keystoneId)}
+                        source={keystoneSource}
                         size={46}
                         borderRadius={23}
-                        alt={keystoneMeta?.name ?? "Keystone"}
+                        transparentBg
+                        alt={rec.keystoneName ?? keystoneMeta?.name ?? "Keystone"}
                       />
                     </View>
 
                     <View style={styles.recTitleCol}>
                       <View style={styles.recTitleRow}>
                         <Text style={styles.recTitle} numberOfLines={1}>
-                          {rec.title ||
-                            `${keystoneMeta?.name ?? "Recommended"} Build`}
+                          {displayTitle}
                         </Text>
                         {rec.position ? (
                           <View style={styles.roleBadge}>
@@ -613,6 +655,7 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
                             source={service.getRuneIconUrl(rec.primaryPerkStyleId)}
                             size={16}
                             borderRadius={8}
+                            transparentBg
                             alt={primaryStyleMeta?.name ?? "Primary"}
                           />
                           <Text style={styles.treeChipText}>
@@ -625,6 +668,7 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
                             source={service.getRuneIconUrl(rec.secondaryPerkStyleId)}
                             size={16}
                             borderRadius={8}
+                            transparentBg
                             alt={secondaryStyleMeta?.name ?? "Secondary"}
                           />
                           <Text style={styles.treeChipText}>
@@ -637,8 +681,9 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
 
                   {/* Selected Perks Preview Strip */}
                   <View style={styles.perkPreviewRow}>
-                    {rec.perks.map((perkId, pIdx) => {
+                    {normalizedPerks.map((perkId, pIdx) => {
                       const isShard = pIdx >= 6;
+                      const detail = rec.perkDetails?.[pIdx];
                       return (
                         <View
                           key={`${perkId}-${pIdx}`}
@@ -649,13 +694,15 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
                           ]}
                         >
                           <CdnImage
-                            source={
-                              isShard
-                                ? service.getStatShardIconUrl(perkId)
-                                : service.getRuneIconUrl(perkId)
-                            }
+                            source={resolvePerkSource(
+                              perkId,
+                              isShard,
+                              detail?.iconPath
+                            )}
                             size={isShard ? 20 : pIdx === 0 ? 28 : 24}
                             borderRadius={14}
+                            transparentBg
+                            alt={detail?.name ?? service.getRuneById(perkId)?.name ?? `Rune ${perkId}`}
                           />
                         </View>
                       );
@@ -666,9 +713,14 @@ export const RunesSheet: React.FC<RunesSheetProps> = ({
                   <Pressable
                     testID={`equip-recommended-${idx}`}
                     accessibilityRole="button"
-                    accessibilityLabel={`Equip ${rec.title || "Recommended"} rune build`}
+                    accessibilityLabel={`Equip ${displayTitle} rune build`}
                     disabled={equippingIndex !== null}
-                    onPress={() => handleEquipRecommended(rec, idx)}
+                    onPress={() =>
+                      handleEquipRecommended(
+                        { ...rec, perks: normalizedPerks, keystoneId },
+                        idx
+                      )
+                    }
                     style={({ pressed }: { pressed: boolean }) => [
                       styles.equipRecBtn,
                       pressed && styles.pressed,

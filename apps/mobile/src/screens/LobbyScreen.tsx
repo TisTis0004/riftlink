@@ -933,7 +933,7 @@ export function LobbyScreen(): React.JSX.Element {
     Platform.OS === "web"
       ? ({
           backgroundImage:
-            "linear-gradient(180deg, rgba(6, 15, 28, 0.16) 0%, rgba(7, 16, 30, 0.72) 56%, rgba(5, 12, 24, 0.96) 100%)",
+            "linear-gradient(180deg, rgba(5, 13, 24, 0.14) 0%, rgba(5, 13, 24, 0.54) 56%, rgba(4, 10, 20, 0.94) 100%)",
         } as unknown as ViewStyle)
       : undefined;
 
@@ -1090,6 +1090,7 @@ export function LobbyScreen(): React.JSX.Element {
                     <View style={styles.modeArtLayer} pointerEvents="none">
                       <CdnImage
                         source={service.getGameModeCardArtUrl(card.assetKey)}
+                        fillContainer
                         resizeMode="cover"
                         style={styles.modeArtImg}
                       />
@@ -1104,7 +1105,8 @@ export function LobbyScreen(): React.JSX.Element {
                           card.assetKey,
                           isSelected
                         )}
-                        size={34}
+                        size={36}
+                        transparentBg
                         resizeMode="contain"
                         alt={`${card.title} crest`}
                       />
@@ -1185,6 +1187,7 @@ export function LobbyScreen(): React.JSX.Element {
               <View style={styles.modeArtLayer} pointerEvents="none">
                 <CdnImage
                   source={service.getGameModeCardArtUrl(lobbyAssetKey)}
+                  fillContainer
                   resizeMode="cover"
                   style={styles.lobbyBannerArt}
                 />
@@ -1249,6 +1252,7 @@ export function LobbyScreen(): React.JSX.Element {
                 <CdnImage
                   source={service.getGameModeCrestUrl(lobbyAssetKey, true)}
                   size={46}
+                  transparentBg
                   resizeMode="contain"
                   alt="Game mode crest"
                 />
@@ -1811,7 +1815,7 @@ const styles = StyleSheet.create({
   },
   modeArtVignette: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(6, 15, 28, 0.56)",
+    backgroundColor: "rgba(5, 13, 24, 0.34)",
   },
   modeCardTopRow: {
     flexDirection: "row",

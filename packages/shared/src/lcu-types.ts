@@ -489,8 +489,17 @@ export interface RunePage {
   isActive?: boolean;
   isDeletable: boolean;
   isEditable: boolean;
+  editable?: boolean;
+  isTemporary?: boolean;
   isValid: boolean;
   order?: number;
+}
+
+export interface RecommendedPerkDetail {
+  id: number;
+  name?: string;
+  iconPath?: string;
+  slotType?: string;
 }
 
 export interface RecommendedRunePage {
@@ -500,6 +509,10 @@ export interface RecommendedRunePage {
   secondaryPerkStyleId: number;
   perks: number[];
   keystoneId: number;
+  keystoneName?: string;
+  keystoneIconPath?: string;
+  perkDetails?: RecommendedPerkDetail[];
+  summonerSpellIds?: number[];
   recommendationId?: string;
   isDefaultPosition?: boolean;
 }

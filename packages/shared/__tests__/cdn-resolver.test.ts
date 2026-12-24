@@ -592,14 +592,16 @@ describe("@riftlink/shared cdn-resolver", () => {
   });
 
   describe("getGameModeCardArtUrl & getGameModeCrestUrl", () => {
-    it("resolves official CommunityDragon map artwork and crests with inline SVG fallbacks", () => {
+    it("resolves official CommunityDragon overhead map artwork, Data Dragon map fallbacks, and crests", () => {
       const service = new CdnAssetService();
       const modes = ["sr", "aram", "featured", "training", "custom"] as const;
 
       for (const mode of modes) {
         const art = service.getGameModeCardArtUrl(mode);
         expect(art.primary).toContain(CDRAGON_BASE);
-        expect(art.primary).toContain("gamemodeassets");
+        expect(art.primary).toMatch(/map-(south|north)\.png$/);
+        expect(art.secondary).toContain(`${DDRAGON_BASE}/cdn/`);
+        expect(art.secondary).toMatch(/\/img\/map\/map\d+\.png$/);
         expect(art.fallback).toContain("data:image/svg+xml");
 
         const activeCrest = service.getGameModeCrestUrl(mode, true);
@@ -611,6 +613,12 @@ describe("@riftlink/shared cdn-resolver", () => {
         expect(defaultCrest.primary).toContain("game-select-icon-default.png");
         expect(defaultCrest.fallback).toContain("data:image/svg+xml");
       }
+
+      // ARAM uses howlingabyss folder & training has its own distinct crest fallback (no classic_sru duplicate)
+      expect(service.getGameModeCrestUrl("aram", true).primary).toContain(
+        "howlingabyss/img/"
+      );
+      expect(service.getGameModeCrestUrl("training", true).secondary).toBeUndefined();
     });
   });
 });

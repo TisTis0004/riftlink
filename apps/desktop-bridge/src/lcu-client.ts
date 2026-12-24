@@ -10,6 +10,7 @@ import {
   type AvailableBotChampion,
   type BlockedPlayer,
   type BridgeSettings,
+  type ChampSelectAction,
   type ChampSelectSession,
   type ChatConversation,
   type ChatMessage,
@@ -27,6 +28,7 @@ import {
   type RankedStats,
   type ReadyCheckState,
   type ReceivedInvitation,
+  type RecommendedPerkDetail,
   type RecommendedRunePage,
   type RunePage,
   type SearchState,
@@ -61,6 +63,253 @@ export interface CreateCustomLobbyOptions {
   pickModeId?: 1 | 2 | 4 | 6;
   teamSize?: number;
   lobbyName?: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Resolves the local player's active Champion Select action across real LCU
+ * edge cases (including when `isInProgress` is omitted/false on a simultaneous
+ * pick group or when `localPlayerCellId` needs numeric normalization).
+ */
+export function resolveLocalChampSelectAction(
+  session: ChampSelectSession,
+  preferredActionId?: number
+): ChampSelectAction | null {
+  const actions2d = Array.isArray(session.actions) ? session.actions : [];
+  const allActions = actions2d.flat();
+  if (allActions.length === 0) return null;
+
+  const localCellId = Number(session.localPlayerCellId);
+
+  if (preferredActionId !== undefined && preferredActionId > 0) {
+    const exact = allActions.find(
+      (a) =>
+        Number(a.id) === Number(preferredActionId) &&
+        !a.completed &&
+        Number(a.actorCellId) === localCellId
+    );
+    if (exact) return exact;
+  }
+
+  const inProgress = allActions.find(
+    (a) =>
+      Number(a.actorCellId) === localCellId &&
+      !a.completed &&
+      Boolean(a.isInProgress) &&
+      (a.type === "ban" || a.type === "pick")
+  );
+  if (inProgress) return inProgress;
+
+  const phase = String(session.timer?.phase ?? "").toUpperCase();
+  if (phase !== "PLANNING" && phase !== "FINALIZATION" && phase !== "GAME_STARTING") {
+    const firstActiveGroup = actions2d.find((group) =>
+      Array.isArray(group) &&
+      group.some((a) => !a.completed && a.type !== "ten_bans_reveal")
+    );
+    if (firstActiveGroup) {
+      const inGroup = firstActiveGroup.find(
+        (a) =>
+          Number(a.actorCellId) === localCellId &&
+          !a.completed &&
+          (a.type === "ban" || a.type === "pick")
+      );
+      if (inGroup) return inGroup;
+    }
+  }
+
+  if (phase === "PLANNING") {
+    return (
+      allActions.find(
+        (a) =>
+          Number(a.actorCellId) === localCellId &&
+          !a.completed &&
+          a.type === "pick"
+      ) ?? null
+    );
+  }
+
+  return null;
+}
+
+export function normalizeRecommendedPosition(
+  position?: string,
+  mapId = 11
+): string {
+  const upper = (position || "").trim().toUpperCase();
+  switch (upper) {
+    case "TOP":
+      return "TOP";
+    case "JUNGLE":
+    case "JGL":
+    case "JG":
+      return "JUNGLE";
+    case "MIDDLE":
+    case "MID":
+      return "MIDDLE";
+    case "BOTTOM":
+    case "BOT":
+    case "ADC":
+      return "BOTTOM";
+    case "UTILITY":
+    case "SUPPORT":
+    case "SUP":
+      return "UTILITY";
+    case "NONE":
+      return "NONE";
+    default:
+      return mapId === 12 ? "NONE" : "";
+  }
+}
+
+/**
+ * Normalizes both real-LCU `LolPerksPerkUIRecommendedPage` objects (where `perks`
+ * is `Array<{ id, name, iconPath, slotType }>` and `keystone` is an object) and
+ * flat numeric perk-ID responses into a clean `RecommendedRunePage[]`.
+ */
+export function normalizeRecommendedRunePagesPayload(
+  raw: unknown,
+  fallbackPosition = "MIDDLE"
+): RecommendedRunePage[] {
+  const list: unknown[] = Array.isArray(raw)
+    ? raw
+    : isPlainRecord(raw) && Array.isArray(raw.pages)
+      ? raw.pages
+      : [];
+
+  const normalized: RecommendedRunePage[] = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!isPlainRecord(item)) continue;
+
+    const primaryPerkStyleId = Number(
+      item.primaryPerkStyleId ?? item.primaryStyleId ?? 0
+    );
+    const secondaryPerkStyleId = Number(
+      item.secondaryPerkStyleId ?? item.subStyleId ?? 0
+    );
+
+    const rawPerkList = Array.isArray(item.perks)
+      ? item.perks
+      : Array.isArray(item.selectedPerkIds)
+        ? item.selectedPerkIds
+        : [];
+
+    const perkDetails: RecommendedPerkDetail[] = [];
+    const perkIds: number[] = [];
+
+    for (const entry of rawPerkList) {
+      if (typeof entry === "number" && Number.isInteger(entry) && entry > 0) {
+        perkIds.push(entry);
+        perkDetails.push({ id: entry });
+      } else if (isPlainRecord(entry)) {
+        const id = Number(entry.id ?? entry.perkId ?? 0);
+        if (Number.isInteger(id) && id > 0) {
+          perkIds.push(id);
+          perkDetails.push({
+            id,
+            ...(typeof entry.name === "string" && entry.name.trim()
+              ? { name: entry.name.trim() }
+              : {}),
+            ...(typeof entry.iconPath === "string" && entry.iconPath.trim()
+              ? { iconPath: entry.iconPath.trim() }
+              : {}),
+            ...(typeof entry.slotType === "string" && entry.slotType.trim()
+              ? { slotType: entry.slotType.trim() }
+              : {}),
+          });
+        }
+      }
+    }
+
+    const keystoneObj = isPlainRecord(item.keystone) ? item.keystone : null;
+    const keystoneId =
+      Number(item.keystoneId ?? 0) ||
+      Number(keystoneObj?.id ?? 0) ||
+      perkIds[0] ||
+      0;
+    const keystoneName =
+      typeof keystoneObj?.name === "string" && keystoneObj.name.trim().length > 0
+        ? keystoneObj.name.trim()
+        : perkDetails[0]?.name;
+    const keystoneIconPath =
+      typeof keystoneObj?.iconPath === "string" &&
+      keystoneObj.iconPath.trim().length > 0
+        ? keystoneObj.iconPath.trim()
+        : perkDetails[0]?.iconPath;
+
+    if (keystoneId > 0 && perkIds.length === 8 && perkIds[0] !== keystoneId) {
+      perkIds.unshift(keystoneId);
+      perkDetails.unshift({
+        id: keystoneId,
+        ...(keystoneName ? { name: keystoneName } : {}),
+        ...(keystoneIconPath ? { iconPath: keystoneIconPath } : {}),
+      });
+    }
+
+    if (primaryPerkStyleId <= 0 || perkIds.length === 0) {
+      continue;
+    }
+
+    const rawTitle =
+      typeof item.title === "string" && item.title.trim().length > 0
+        ? item.title.trim()
+        : typeof item.name === "string" && item.name.trim().length > 0
+          ? item.name.trim()
+          : "";
+    const primaryAttr =
+      typeof item.primaryRecommendationAttribute === "string" &&
+      item.primaryRecommendationAttribute.trim().length > 0
+        ? item.primaryRecommendationAttribute.trim()
+        : "";
+    const resolvedTitle =
+      rawTitle ||
+      (keystoneName && primaryAttr
+        ? `${keystoneName} • ${primaryAttr}`
+        : keystoneName || primaryAttr || undefined);
+
+    const summonerSpellIds = Array.isArray(item.summonerSpellIds)
+      ? item.summonerSpellIds
+          .map((s) => Number(s))
+          .filter((n) => Number.isInteger(n) && n > 0)
+      : undefined;
+
+    const pos =
+      typeof item.position === "string" && item.position.trim().length > 0
+        ? item.position.trim().toUpperCase()
+        : fallbackPosition.toUpperCase();
+
+    normalized.push({
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      position: pos,
+      primaryPerkStyleId,
+      secondaryPerkStyleId,
+      perks: perkIds,
+      keystoneId,
+      ...(keystoneName ? { keystoneName } : {}),
+      ...(keystoneIconPath ? { keystoneIconPath } : {}),
+      ...(perkDetails.length > 0 ? { perkDetails } : {}),
+      ...(summonerSpellIds && summonerSpellIds.length > 0
+        ? { summonerSpellIds }
+        : {}),
+      recommendationId:
+        typeof item.recommendationId === "string" &&
+        item.recommendationId.trim().length > 0
+          ? item.recommendationId.trim()
+          : typeof item.runeRecommendationId === "string" &&
+              item.runeRecommendationId.trim().length > 0
+            ? item.runeRecommendationId.trim()
+            : `rec-${primaryPerkStyleId}-${keystoneId}-${i}`,
+      ...(typeof item.isDefaultPosition === "boolean"
+        ? { isDefaultPosition: item.isDefaultPosition }
+        : {}),
+    });
+  }
+
+  return normalized;
 }
 
 export interface ChampSelectReportPayload {
@@ -768,11 +1017,121 @@ export class LcuClient extends EventEmitter {
     return this.request<LobbyState>("GET", "/lol-lobby/v2/lobby");
   }
 
-  async createPracticeToolLobby(): Promise<LobbyState> {
-    // Clear any pre-existing lobby so LCU never rejects with INVALID_LOBBY
+  private async clearExistingLobbyIfPresent(): Promise<void> {
+    const existing = await this.getLobby().catch(() => null);
+    if (!existing) return;
     await this.leaveLobby().catch(() => {});
+    // Give Riot's rcp-be-lol-lobby plugin a brief window to finish tearing down the prior party
+    await new Promise((resolve) => setTimeout(resolve, 160));
+  }
+
+  private async fetchLiveCustomSubcategories(): Promise<
+    Array<Record<string, unknown>>
+  > {
+    const endpoints = [
+      "/lol-game-queues/v1/custom",
+      "/lol-game-queues/v1/custom-non-default",
+    ];
+    const results: Array<Record<string, unknown>> = [];
+    for (const ep of endpoints) {
+      try {
+        const raw = await this.request<unknown>("GET", ep);
+        if (isPlainRecord(raw) && Array.isArray(raw.subcategories)) {
+          for (const sub of raw.subcategories) {
+            if (isPlainRecord(sub)) results.push(sub);
+          }
+        } else if (Array.isArray(raw)) {
+          for (const entry of raw) {
+            if (isPlainRecord(entry)) {
+              if (Array.isArray(entry.subcategories)) {
+                for (const sub of entry.subcategories) {
+                  if (isPlainRecord(sub)) results.push(sub);
+                }
+              } else {
+                results.push(entry);
+              }
+            }
+          }
+        }
+      } catch {
+        // Endpoint may be unavailable on some patches/mocks
+      }
+    }
+    return results;
+  }
+
+  private buildCustomConfigsFromLiveSubcategories(
+    subcategories: Array<Record<string, unknown>>,
+    targetMode: string,
+    targetMapId: number,
+    preferredMutatorId?: number,
+    lobbyName = "Custom Game"
+  ): unknown[] {
+    const payloads: unknown[] = [];
+    for (const sub of subcategories) {
+      const mode = String(sub.gameMode ?? "").toUpperCase();
+      const mapId = Number(sub.mapId ?? 0);
+      if (mode !== targetMode) continue;
+      if (targetMapId > 0 && mapId > 0 && mapId !== targetMapId) continue;
+
+      const mutatorsList = Array.isArray(sub.mutators)
+        ? sub.mutators.filter(isPlainRecord)
+        : [];
+      const chosenMutator =
+        (preferredMutatorId !== undefined
+          ? mutatorsList.find((m) => Number(m.id) === preferredMutatorId)
+          : undefined) ??
+        mutatorsList[0] ?? { id: preferredMutatorId ?? 1 };
+      const mutatorId = Number(chosenMutator.id) || preferredMutatorId || 1;
+      const teamSize = Math.min(
+        5,
+        Math.max(
+          1,
+          Number(sub.numPlayersPerTeam ?? sub.teamSize ?? 5) || 5
+        )
+      );
+
+      const spectatorPolicies = Array.isArray(sub.spectatorPolicies)
+        ? sub.spectatorPolicies.filter((p): p is string => typeof p === "string")
+        : [];
+      const preferredSpectator =
+        spectatorPolicies[0] ||
+        (targetMode === "PRACTICETOOL" ? "NotAllowed" : "AllAllowed");
+
+      payloads.push({
+        customGameLobby: {
+          configuration: {
+            gameMode: mode,
+            gameMutator: "",
+            gameServerRegion: "",
+            mapId: mapId || targetMapId,
+            mutators: { id: mutatorId },
+            spectatorPolicy: preferredSpectator,
+            teamSize,
+          },
+          lobbyName,
+          lobbyPassword: null,
+        },
+        isCustom: true,
+      });
+    }
+    return payloads;
+  }
+
+  async createPracticeToolLobby(): Promise<LobbyState> {
+    await this.clearExistingLobbyIfPresent();
+
+    const liveSubs = await this.fetchLiveCustomSubcategories();
+    const livePayloads = this.buildCustomConfigsFromLiveSubcategories(
+      liveSubs,
+      "PRACTICETOOL",
+      11,
+      1,
+      "Practice Tool"
+    );
 
     const strategies: unknown[] = [
+      ...livePayloads,
       {
         customGameLobby: {
           configuration: {
@@ -797,7 +1156,39 @@ export class LcuClient extends EventEmitter {
             gameServerRegion: "",
             mapId: 11,
             mutators: { id: 1 },
+            spectatorPolicy: "AllAllowed",
+            teamSize: 5,
+          },
+          lobbyName: "Practice Tool",
+          lobbyPassword: null,
+        },
+        isCustom: true,
+      },
+      {
+        customGameLobby: {
+          configuration: {
+            gameMode: "PRACTICETOOL",
+            gameMutator: "",
+            gameServerRegion: "",
+            mapId: 11,
+            mutators: { id: 1 },
             spectatorPolicy: "NotAllowed",
+            teamSize: 1,
+          },
+          lobbyName: "Practice Tool",
+          lobbyPassword: "",
+        },
+        isCustom: true,
+      },
+      {
+        customGameLobby: {
+          configuration: {
+            gameMode: "PRACTICETOOL",
+            gameMutator: "",
+            gameServerRegion: "",
+            mapId: 11,
+            mutators: { id: 1 },
+            spectatorPolicy: "AllAllowed",
             teamSize: 1,
           },
           lobbyName: "Practice Tool",
@@ -807,6 +1198,28 @@ export class LcuClient extends EventEmitter {
       },
       { queueId: 3140 },
     ];
+
+    // Also inspect live raw queues for any explicit PRACTICETOOL queueId
+    try {
+      const rawQueues = await this.request<GameQueue[]>(
+        "GET",
+        "/lol-game-queues/v1/queues"
+      );
+      if (Array.isArray(rawQueues)) {
+        const ptQueue = rawQueues.find(
+          (q) =>
+            String(q?.gameMode ?? "").toUpperCase() === "PRACTICETOOL" &&
+            typeof q.id === "number" &&
+            q.id > 0 &&
+            q.id !== 3140
+        );
+        if (ptQueue) {
+          strategies.push({ queueId: ptQueue.id });
+        }
+      }
+    } catch {
+      // Ignore raw queue discovery error
+    }
 
     let lastError: unknown;
     for (const payload of strategies) {
@@ -829,19 +1242,37 @@ export class LcuClient extends EventEmitter {
       return this.createPracticeToolLobby();
     }
 
-    await this.leaveLobby().catch(() => {});
+    await this.clearExistingLobbyIfPresent();
 
     const isAram = options.mode === "ARAM" || options.mapId === 12;
     const mapId = isAram ? 12 : 11;
     const gameMode = isAram ? "ARAM" : "CLASSIC";
-    const mutatorId = options.pickModeId ?? (isAram ? 4 : 1);
+    const requestedMutatorId = options.pickModeId ?? (isAram ? 4 : 1);
     const teamSize = Math.min(5, Math.max(1, options.teamSize ?? 5));
     const lobbyName =
       options.lobbyName?.trim() ||
       (isAram ? "Howling Abyss Custom" : "Custom Game");
 
-    const strategies: unknown[] = [
-      {
+    const liveSubs = await this.fetchLiveCustomSubcategories();
+    const livePayloads = this.buildCustomConfigsFromLiveSubcategories(
+      liveSubs,
+      gameMode,
+      mapId,
+      requestedMutatorId,
+      lobbyName
+    );
+
+    const mutatorCandidates = Array.from(
+      new Set(
+        isAram
+          ? [requestedMutatorId, 4, 1]
+          : [requestedMutatorId, 2, 1, 6]
+      )
+    );
+
+    const strategies: unknown[] = [...livePayloads];
+    for (const mutatorId of mutatorCandidates) {
+      strategies.push({
         customGameLobby: {
           configuration: {
             gameMode,
@@ -856,8 +1287,8 @@ export class LcuClient extends EventEmitter {
           lobbyPassword: null,
         },
         isCustom: true,
-      },
-      {
+      });
+      strategies.push({
         customGameLobby: {
           configuration: {
             gameMode,
@@ -872,8 +1303,8 @@ export class LcuClient extends EventEmitter {
           lobbyPassword: "",
         },
         isCustom: true,
-      },
-    ];
+      });
+    }
 
     let lastError: unknown;
     for (const payload of strategies) {
@@ -1303,9 +1734,29 @@ export class LcuClient extends EventEmitter {
   }
 
   async hoverChampion(actionId: number, championId: number): Promise<void> {
+    const session = await this.getChampSelectSession().catch(() => null);
+    if (session && Array.isArray(session.actions) && session.actions.flat().length === 0) {
+      await this.request<void>(
+        "PATCH",
+        "/lol-champ-select/v1/session/my-selection",
+        { championId }
+      );
+      return;
+    }
+
+    const liveAction = session
+      ? resolveLocalChampSelectAction(session, actionId)
+      : null;
+    const targetId = liveAction?.id ?? actionId;
+
+    // Avoid redundant PATCH when championId is already set on this action (real LCU can 500)
+    if (liveAction && liveAction.championId === championId) {
+      return;
+    }
+
     await this.request<void>(
       "PATCH",
-      `/lol-champ-select/v1/session/actions/${actionId}`,
+      `/lol-champ-select/v1/session/actions/${targetId}`,
       { championId }
     );
   }
@@ -1313,18 +1764,73 @@ export class LcuClient extends EventEmitter {
   async completeChampSelectAction(
     actionId: number,
     championId?: number
-  ): Promise<void> {
-    if (championId !== undefined) {
+  ): Promise<ChampSelectSession | null> {
+    const session = await this.getChampSelectSession().catch(() => null);
+
+    // Blind Pick / simultaneous selection without action items
+    if (
+      session &&
+      Array.isArray(session.actions) &&
+      session.actions.flat().length === 0 &&
+      championId &&
+      championId > 0
+    ) {
       await this.request<void>(
         "PATCH",
-        `/lol-champ-select/v1/session/actions/${actionId}`,
-        { championId }
+        "/lol-champ-select/v1/session/my-selection",
+        { championId, completed: true }
       );
+      return this.getChampSelectSession().catch(() => null);
     }
-    await this.request<void>(
-      "POST",
-      `/lol-champ-select/v1/session/actions/${actionId}/complete`
-    );
+
+    const liveAction = session
+      ? resolveLocalChampSelectAction(session, actionId)
+      : null;
+    const targetId = liveAction?.id ?? actionId;
+    const effectiveChampId =
+      championId !== undefined && championId > 0
+        ? championId
+        : (liveAction?.championId ?? 0);
+
+    // Step 1: Ensure championId is set on LCU only if it differs from what's currently hovered
+    if (effectiveChampId > 0 && liveAction?.championId !== effectiveChampId) {
+      await this.request<void>(
+        "PATCH",
+        `/lol-champ-select/v1/session/actions/${targetId}`,
+        { championId: effectiveChampId }
+      ).catch(() => {});
+    }
+
+    // Step 2: Lock in via PATCH { completed: true } (handles both hover+lock atomically on live LCU)
+    let patchError: unknown = null;
+    try {
+      await this.request<void>(
+        "PATCH",
+        `/lol-champ-select/v1/session/actions/${targetId}`,
+        {
+          ...(effectiveChampId > 0 ? { championId: effectiveChampId } : {}),
+          completed: true,
+        }
+      );
+    } catch (err) {
+      patchError = err;
+    }
+
+    // Step 3: Verify completion in live session; if still not completed or PATCH failed, call POST /complete
+    let updated = await this.getChampSelectSession().catch(() => null);
+    const updatedAction = updated?.actions
+      ?.flat()
+      .find((a) => Number(a.id) === Number(targetId));
+
+    if (patchError !== null || (updatedAction && !updatedAction.completed)) {
+      await this.request<void>(
+        "POST",
+        `/lol-champ-select/v1/session/actions/${targetId}/complete`
+      );
+      updated = await this.getChampSelectSession().catch(() => updated);
+    }
+
+    return updated;
   }
 
   async updateMySelection(patch: ChampSelectSelectionPatch): Promise<void> {
@@ -1431,25 +1937,144 @@ export class LcuClient extends EventEmitter {
     await this.request<void>("DELETE", `/lol-perks/v1/pages/${pageId}`);
   }
 
+  async applyRecommendedRunePage(input: {
+    name: string;
+    primaryStyleId: number;
+    subStyleId: number;
+    selectedPerkIds: number[];
+  }): Promise<RunePage> {
+    const cleanPerks = input.selectedPerkIds
+      .map((p) => Number(p))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (cleanPerks.length === 0) {
+      throw new Error("Recommended rune page contains no valid perks");
+    }
+
+    const pages = await this.getRunePages().catch(() => [] as RunePage[]);
+    const isEditable = (p: RunePage): boolean =>
+      p.isTemporary === true || (p.isEditable !== false && p.editable !== false);
+
+    const target =
+      pages.find((p) => p.isTemporary === true) ??
+      pages.find(
+        (p) =>
+          isEditable(p) &&
+          (p.name.startsWith("Recommended") || p.name.includes("•"))
+      ) ??
+      pages.find((p) => isEditable(p) && p.current) ??
+      pages.find((p) => isEditable(p));
+
+    let saved: RunePage | null = null;
+
+    if (target) {
+      try {
+        saved = await this.saveRunePage({
+          id: target.id,
+          name: input.name,
+          primaryStyleId: input.primaryStyleId,
+          subStyleId: input.subStyleId,
+          selectedPerkIds: cleanPerks,
+          current: true,
+        });
+      } catch {
+        saved = null;
+      }
+    }
+
+    if (!saved) {
+      try {
+        saved = await this.saveRunePage({
+          name: input.name,
+          primaryStyleId: input.primaryStyleId,
+          subStyleId: input.subStyleId,
+          selectedPerkIds: cleanPerks,
+          current: true,
+        });
+      } catch (err) {
+        // Account may be at max custom pages — recycle a deletable editable page and retry
+        const recyclable = pages.find(
+          (p) => isEditable(p) && p.isDeletable !== false
+        );
+        if (!recyclable) throw err;
+        await this.deleteRunePage(recyclable.id).catch(() => {});
+        saved = await this.saveRunePage({
+          name: input.name,
+          primaryStyleId: input.primaryStyleId,
+          subStyleId: input.subStyleId,
+          selectedPerkIds: cleanPerks,
+          current: true,
+        });
+      }
+    }
+
+    // Explicitly switch active page in LCU so Champion Select equips it immediately
+    if (saved && saved.id > 0) {
+      await this.selectRunePage(saved.id).catch(() => {});
+    }
+
+    return { ...saved, current: true };
+  }
+
   async getRecommendedRunePages(
     championId: number,
     position = "MIDDLE",
     mapId = 11
   ): Promise<RecommendedRunePage[]> {
-    const raw = await this.request<unknown>(
-      "GET",
-      `/lol-perks/v1/recommended-pages/champion/${championId}/position/${encodeURIComponent(position)}/map/${mapId}`
-    );
-    if (Array.isArray(raw)) {
-      return raw as RecommendedRunePage[];
+    const normalizedPos = normalizeRecommendedPosition(position, mapId);
+    const candidatePositions: string[] = [];
+    const pushPos = (p: string) => {
+      const upper = p.trim().toUpperCase();
+      if (upper && !candidatePositions.includes(upper)) {
+        candidatePositions.push(upper);
+      }
+    };
+
+    if (normalizedPos) {
+      pushPos(normalizedPos);
     }
-    if (
-      raw &&
-      typeof raw === "object" &&
-      Array.isArray((raw as Record<string, unknown>).pages)
-    ) {
-      return (raw as { pages: RecommendedRunePage[] }).pages;
+
+    // Query LCU's own recommended positions for this champion when position isn't known or as fallback
+    try {
+      const champPositions = await this.request<unknown>(
+        "GET",
+        `/lol-perks/v1/recommended-pages-position/champion/${championId}`
+      );
+      if (Array.isArray(champPositions)) {
+        for (const p of champPositions) {
+          if (typeof p === "string") pushPos(p);
+        }
+      }
+    } catch {
+      // Optional endpoint on some LCU versions
     }
+
+    const fallbackPositions =
+      mapId === 12
+        ? ["NONE", "MIDDLE"]
+        : ["MIDDLE", "TOP", "JUNGLE", "BOTTOM", "UTILITY", "NONE"];
+    for (const p of fallbackPositions) {
+      pushPos(p);
+    }
+
+    const mapCandidates = mapId === 11 ? [11] : [mapId, 11];
+
+    for (const candidateMap of mapCandidates) {
+      for (const pos of candidatePositions) {
+        try {
+          const raw = await this.request<unknown>(
+            "GET",
+            `/lol-perks/v1/recommended-pages/champion/${championId}/position/${encodeURIComponent(pos)}/map/${candidateMap}`
+          );
+          const parsed = normalizeRecommendedRunePagesPayload(raw, pos);
+          if (parsed.length > 0) {
+            return parsed;
+          }
+        } catch {
+          // Try next position/map candidate
+        }
+      }
+    }
+
     return [];
   }
 

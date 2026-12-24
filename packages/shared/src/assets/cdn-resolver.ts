@@ -947,31 +947,32 @@ export class CdnAssetService {
 
   getGameModeCardArtUrl(mode: GameModeAssetKey): ResolvedAssetUrl {
     const prefix = `${CDRAGON_BASE}/plugins/rcp-be-lol-game-data/global/default/content/src/leagueclient/gamemodeassets`;
+    const ddMap = `${DDRAGON_BASE}/cdn/${this.state.version}/img/map`;
     switch (mode) {
       case "sr":
         return {
-          primary: `${prefix}/classic_sru/img/parties-background.jpg`,
-          secondary: `${prefix}/classic_sru/img/gameflow-background.jpg`,
+          primary: `${prefix}/classic_sru/img/map-south.png`,
+          secondary: `${ddMap}/map11.png`,
           fallback: GAME_MODE_CARD_ART_SVGS.sr,
         };
       case "aram":
         return {
-          primary: `${prefix}/aram/img/parties-background.jpg`,
-          secondary: `${prefix}/aram/img/gameflow-background.jpg`,
+          primary: `${prefix}/howlingabyss/img/map-south.png`,
+          secondary: `${ddMap}/map12.png`,
           fallback: GAME_MODE_CARD_ART_SVGS.aram,
         };
       case "featured":
         return {
-          primary: `${prefix}/cherry/img/parties-background.jpg`,
-          secondary: `${prefix}/urf/img/parties-background.jpg`,
+          primary: `${prefix}/cherry/img/map-south.png`,
+          secondary: `${ddMap}/map30.png`,
           fallback: GAME_MODE_CARD_ART_SVGS.featured,
         };
       case "training":
       case "custom":
       default:
         return {
-          primary: `${prefix}/practicetool/img/parties-background.jpg`,
-          secondary: `${prefix}/classic_sru/img/gameflow-background.jpg`,
+          primary: `${prefix}/classic_sru/img/map-north.png`,
+          secondary: `${ddMap}/map11.png`,
           fallback: GAME_MODE_CARD_ART_SVGS[mode] ?? GAME_MODE_CARD_ART_SVGS.training,
         };
     }
@@ -992,8 +993,8 @@ export class CdnAssetService {
         };
       case "aram":
         return {
-          primary: `${prefix}/aram/img/${iconFile}`,
-          secondary: `${prefix}/aram/img/game-select-icon-hover.png`,
+          primary: `${prefix}/howlingabyss/img/${iconFile}`,
+          secondary: `${prefix}/howlingabyss/img/game-select-icon-hover.png`,
           fallback: GAME_MODE_CREST_SVGS.aram,
         };
       case "featured":
@@ -1007,7 +1008,6 @@ export class CdnAssetService {
       default:
         return {
           primary: `${prefix}/practicetool/img/${iconFile}`,
-          secondary: `${prefix}/classic_sru/img/game-select-icon-default.png`,
           fallback: GAME_MODE_CREST_SVGS[mode] ?? GAME_MODE_CREST_SVGS.training,
         };
     }

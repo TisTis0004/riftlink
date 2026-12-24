@@ -16,6 +16,8 @@ export interface CdnImageProps {
   size?: number;
   width?: number;
   height?: number;
+  fillContainer?: boolean;
+  transparentBg?: boolean;
   borderRadius?: number;
   resizeMode?: "cover" | "contain";
   alt?: string;
@@ -77,6 +79,8 @@ export const CdnImage: React.FC<CdnImageProps> = ({
   size,
   width,
   height,
+  fillContainer = false,
+  transparentBg = false,
   borderRadius = 0,
   resizeMode = "cover",
   alt,
@@ -110,8 +114,8 @@ export const CdnImage: React.FC<CdnImageProps> = ({
     candidates[Math.min(candidateIndex, Math.max(0, candidates.length - 1))] ??
     "";
 
-  const resolvedWidth = width ?? size ?? 48;
-  const resolvedHeight = height ?? size ?? 48;
+  const resolvedWidth = fillContainer ? "100%" : (width ?? size ?? 48);
+  const resolvedHeight = fillContainer ? "100%" : (height ?? size ?? 48);
 
   const handleError = () => {
     if (candidateIndex + 1 < candidates.length) {
@@ -136,6 +140,7 @@ export const CdnImage: React.FC<CdnImageProps> = ({
       accessibilityLabel={alt}
       style={[
         styles.container,
+        transparentBg && styles.containerTransparent,
         {
           width: resolvedWidth,
           height: resolvedHeight,
@@ -162,7 +167,7 @@ export const CdnImage: React.FC<CdnImageProps> = ({
         />
       ) : null}
 
-      {!loaded ? (
+      {!loaded && !transparentBg ? (
         <View
           pointerEvents="none"
           testID={testID ? `${testID}-skeleton` : undefined}
@@ -182,6 +187,9 @@ const styles = StyleSheet.create({
     position: "relative",
     overflow: "hidden",
     backgroundColor: HEXTECH.surfaceElevated,
+  },
+  containerTransparent: {
+    backgroundColor: "transparent",
   },
   image: {
     width: "100%",

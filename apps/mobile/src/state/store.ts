@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  CUSTOM_GAME_QUEUE_ID,
   EMOTE_WHEEL_SLOTS,
   parsePairingInput,
   type AvailableBotChampion,
@@ -155,6 +156,9 @@ function sanitizeToastBody(body?: string): string | undefined {
       "League Client couldn't open that lobby right now — try leaving any open lobby first.";
   } else if (/QPInvalidPositionSelectionRestriction/i.test(cleaned)) {
     cleaned = "Choose two different lanes before starting matchmaking.";
+  } else if (/Unsupported RPC method/i.test(cleaned)) {
+    cleaned =
+      "Please update RiftLink on your PC to the latest version (v1.2.1) to use this mode.";
   }
   return cleaned.length > 0 ? cleaned : undefined;
 }
@@ -443,6 +447,7 @@ export interface RiftStoreState {
   lastStateSeq: number;
   lastSyncedAt: number | null;
   isSyncing: boolean;
+  syncPromptHighlighted: boolean;
 
   // UI & preferences
   activeTab: ActiveTab;
@@ -619,6 +624,11 @@ export interface RiftStoreState {
     position?: string,
     mapId?: number
   ) => Promise<RecommendedRunePage[]>;
+  applyRecommendedRunes: (
+    rec: RecommendedRunePage,
+    championId?: number,
+    championName?: string
+  ) => Promise<RunePage | null>;
   selectRunePage: (pageId: number) => Promise<{ ok: true } | null>;
   saveRunePage: (page: SaveRunePagePayload) => Promise<RunePage | null>;
   deleteRunePage: (pageId: number) => Promise<{ ok: true } | null>;
@@ -670,6 +680,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     deviceId: getOrCreateDeviceId(),
     deviceToken: storage.getItem(STORAGE_KEYS.deviceToken),
     isSyncing: false,
+    syncPromptHighlighted: false,
 
     activeTab: "profile",
     hapticsEnabled: readBoolPref(STORAGE_KEYS.hapticsEnabled, true),
@@ -741,10 +752,20 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
               // Online, connecting & background-retrying states never show red error banners
               nextErr = null;
             }
+            const becameOnline =
+              (mode === "lan" || mode === "relay") &&
+              state.connectionMode !== "lan" &&
+              state.connectionMode !== "relay";
             return {
               connectionMode: mode,
               connectionError: nextErr,
               errorBanner: nextErr,
+              syncPromptHighlighted:
+                mode === "disconnected"
+                  ? false
+                  : becameOnline
+                    ? true
+                    : state.syncPromptHighlighted,
             };
           });
         },
@@ -908,6 +929,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         pairingPayload: null,
         deviceToken: null,
         isSyncing: false,
+        syncPromptHighlighted: false,
       });
     },
 
@@ -915,8 +937,13 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       if (!activeConnection || get().isSyncing) {
         return null;
       }
-      set({ isSyncing: true });
+      set({ isSyncing: true, syncPromptHighlighted: false });
       try {
+        if (!get().lcuConnected) {
+          await get()
+            .rpc("bridge.reconnectLcu")
+            .catch(() => null);
+        }
         const snapshot = await get().rpc("sync.fullState");
         get().applySnapshot(snapshot);
         return snapshot;
@@ -1591,6 +1618,14 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
 
     // ---- Lobby & Matchmaking ----
     createLobby: async (queueId: number): Promise<LobbyState | null> => {
+      if (queueId === CUSTOM_GAME_QUEUE_ID) {
+        return get().createCustomLobby({
+          mode: "CLASSIC",
+          mapId: 11,
+          pickModeId: 1,
+          teamSize: 5,
+        });
+      }
       return get().executeOptimistic(
         () => ({}),
         async () => {
@@ -2116,44 +2151,39 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       triggerImpactHaptic(get().hapticsEnabled);
       const currentAction = get()
         .champSelect?.actions.flat()
-        .find((a) => a.id === actionId);
+        .find((a) => Number(a.id) === Number(actionId));
       const resolvedChampionId = championId ?? currentAction?.championId ?? 0;
 
+      // Do NOT optimistically mark completed=true before LCU confirms; otherwise
+      // any LCU rejection or race prematurely flips the UI to "Waiting for your turn".
+      const preSeq = get().lastStateSeq;
       return get().executeOptimistic(
-        (state) => {
-          if (!state.champSelect) return {};
-          return {
-            champSelect: {
-              ...state.champSelect,
-              actions: state.champSelect.actions.map((group) =>
-                group.map((a) =>
-                  a.id === actionId
-                    ? {
-                        ...a,
-                        championId: resolvedChampionId || a.championId,
-                        completed: true,
-                        isInProgress: false,
-                      }
-                    : a
-                )
-              ),
-            },
-          };
-        },
-        () => {
-          if (currentAction?.type === "ban") {
-            return get().rpc("champSelect.ban", {
-              actionId,
-              championId: resolvedChampionId,
-              completed: true,
-            });
+        () => ({}),
+        async () => {
+          const res =
+            currentAction?.type === "ban"
+              ? await get().rpc("champSelect.ban", {
+                  actionId,
+                  championId: resolvedChampionId,
+                  completed: true,
+                })
+              : await get().rpc("champSelect.lock", {
+                  actionId,
+                  championId: resolvedChampionId,
+                });
+          if (
+            res &&
+            "session" in res &&
+            res.session &&
+            get().lastStateSeq === preSeq
+          ) {
+            set({ champSelect: res.session });
           }
-          return get().rpc("champSelect.lock", {
-            actionId,
-            championId: resolvedChampionId,
-          });
+          return { ok: true as const };
         },
-        "Failed to lock in selection"
+        currentAction?.type === "ban"
+          ? "Failed to ban champion"
+          : "Failed to lock in champion"
       );
     },
 
@@ -2381,6 +2411,63 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         }
         return [];
       }
+    },
+
+    applyRecommendedRunes: async (
+      rec: RecommendedRunePage,
+      championId = 0,
+      championName?: string
+    ): Promise<RunePage | null> => {
+      const cleanPerks = (rec.perks ?? [])
+        .map((p) => Number(p))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      const baseTitle =
+        rec.title || rec.keystoneName || "Recommended";
+      const pageTitle =
+        championName &&
+        !baseTitle.toLowerCase().startsWith(championName.toLowerCase())
+          ? `${championName} · ${baseTitle}`.slice(0, 48)
+          : baseTitle.slice(0, 48);
+
+      return get().executeOptimistic(
+        () => ({}),
+        async () => {
+          const saved = await get().rpc("runes.applyRecommended", {
+            championId,
+            position: rec.position,
+            primaryStyleId: rec.primaryPerkStyleId,
+            subStyleId: rec.secondaryPerkStyleId,
+            selectedPerkIds: cleanPerks,
+            name: pageTitle,
+          });
+
+          set((state) => {
+            const exists = state.runePages.some((p) => p.id === saved.id);
+            const nextPages = exists
+              ? state.runePages.map((p) =>
+                  p.id === saved.id
+                    ? { ...saved, current: true }
+                    : { ...p, current: false }
+                )
+              : [
+                  ...state.runePages.map((p) => ({ ...p, current: false })),
+                  { ...saved, current: true },
+                ];
+            return {
+              runePages: nextPages,
+              currentRunePageId: saved.id,
+            };
+          });
+
+          get().pushToast({
+            type: "success",
+            title: "Runes Equipped",
+            body: saved.name || pageTitle,
+          });
+          return saved;
+        },
+        "Failed to equip recommended runes"
+      );
     },
 
     selectRunePage: async (pageId: number): Promise<{ ok: true } | null> => {

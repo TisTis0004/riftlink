@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -165,13 +165,21 @@ const REPORT_CATEGORIES: ReadonlyArray<{
 
 const TINT = {
   cardGlass: "rgba(9, 20, 40, 0.86)",
-  elevatedGlass: "rgba(15, 31, 56, 0.84)",
+  elevatedGlass: "rgba(14, 28, 52, 0.84)",
   dockGlass: "rgba(9, 20, 40, 0.94)",
+  allyBlue: "#3B82F6",
+  allyBlueLight: "#60A5FA",
+  allyBlueSoft: "rgba(59, 130, 246, 0.14)",
+  allyBlueBorder: "rgba(96, 165, 250, 0.42)",
+  enemyRose: "#F87171",
+  enemyRoseSoft: "rgba(248, 113, 113, 0.1)",
+  enemySlateBorder: "rgba(148, 163, 184, 0.24)",
+  banBtnBg: "#9F2B3E",
   cyanSoft: "rgba(10, 200, 185, 0.14)",
   goldSoft: "rgba(200, 170, 110, 0.16)",
-  crimsonSoft: "rgba(232, 64, 87, 0.16)",
-  amberSoft: "rgba(245, 158, 11, 0.18)",
-  bgSlot: "rgba(5, 14, 27, 0.9)",
+  crimsonSoft: "rgba(232, 64, 87, 0.14)",
+  amberSoft: "rgba(245, 158, 11, 0.16)",
+  bgSlot: "rgba(6, 15, 29, 0.9)",
 } as const;
 
 type SwapKind = "pickOrder" | "position" | "trade";
@@ -411,12 +419,15 @@ export function ChampSelectScreen({
   const [sendingChat, setSendingChat] = useState(false);
   const [seenChatCount, setSeenChatCount] = useState(0);
 
-  // Report Player modal state
+  // Report Player & Teammate Actions sheet state
+  const [allyActionsTarget, setAllyActionsTarget] =
+    useState<ChampSelectTeamMember | null>(null);
   const [reportTarget, setReportTarget] =
     useState<ChampSelectTeamMember | null>(null);
   const [reportCategories, setReportCategories] = useState<string[]>([]);
   const [reportComment, setReportComment] = useState("");
   const [submittingReport, setSubmittingReport] = useState(false);
+  const prevActionKeyRef = useRef<string>("none");
 
   // Inject GPU CSS keyframes once on web
   useEffect(() => {
@@ -445,71 +456,189 @@ export function ChampSelectScreen({
   }, []);
 
   // Flatten all actions safely
-  const allActions = useMemo<ChampSelectAction[]>(
-    () => (champSelect ? champSelect.actions.flat() : []),
+  const actions2d = useMemo<ChampSelectAction[][]>(
+    () => (champSelect && Array.isArray(champSelect.actions) ? champSelect.actions : []),
     [champSelect]
   );
 
-  const localCellId = champSelect?.localPlayerCellId ?? -1;
+  const allActions = useMemo<ChampSelectAction[]>(
+    () => actions2d.flat(),
+    [actions2d]
+  );
+
+  // Robust localCellId resolution across numeric/string cellId & summoner fallback
+  const localCellId = useMemo<number>(() => {
+    if (!champSelect) return -1;
+    const rawCell = Number(champSelect.localPlayerCellId);
+    if (
+      Number.isFinite(rawCell) &&
+      champSelect.myTeam.some((m) => Number(m.cellId) === rawCell)
+    ) {
+      return rawCell;
+    }
+    if (summoner) {
+      const matched = champSelect.myTeam.find(
+        (m) =>
+          (summoner.puuid && m.puuid === summoner.puuid) ||
+          (summoner.summonerId && Number(m.summonerId) === Number(summoner.summonerId))
+      );
+      if (matched) return Number(matched.cellId);
+    }
+    return Number.isFinite(rawCell) ? rawCell : -1;
+  }, [champSelect, summoner]);
 
   const localMember = useMemo(
     () =>
-      champSelect?.myTeam.find((m) => m.cellId === localCellId) ??
+      champSelect?.myTeam.find((m) => Number(m.cellId) === localCellId) ??
       champSelect?.myTeam[0] ??
       null,
     [champSelect, localCellId]
   );
 
-  const activeLocalAction = useMemo(
-    () =>
-      allActions.find(
+  const isPlanning = champSelect?.timer.phase === "PLANNING";
+  const isFinalization =
+    champSelect?.timer.phase === "FINALIZATION" ||
+    champSelect?.timer.phase === "GAME_STARTING";
+  const localChampionLocked = Boolean(
+    localMember && localMember.championId > 0
+  );
+
+  // Active turn group: first uncompleted group in 2D actions array
+  const firstUncompletedGroup = useMemo<ChampSelectAction[] | null>(() => {
+    if (isPlanning || isFinalization) return null;
+    return (
+      actions2d.find(
+        (group) =>
+          Array.isArray(group) &&
+          group.some((a) => !a.completed && a.type !== "ten_bans_reveal")
+      ) ?? null
+    );
+  }, [actions2d, isPlanning, isFinalization]);
+
+  const activeLocalAction = useMemo<ChampSelectAction | null>(() => {
+    if (!champSelect) return null;
+    // 1. Explicit in-progress action owned by local player
+    const explicit = allActions.find(
+      (a) =>
+        Number(a.actorCellId) === localCellId &&
+        Boolean(a.isInProgress) &&
+        !a.completed &&
+        (a.type === "ban" || a.type === "pick")
+    );
+    if (explicit) return explicit;
+
+    // 2. Active turn group fallback (handles simultaneous pick pairs where LCU omits isInProgress)
+    if (firstUncompletedGroup) {
+      const inGroup = firstUncompletedGroup.find(
         (a) =>
-          a.actorCellId === localCellId &&
-          a.isInProgress &&
+          Number(a.actorCellId) === localCellId &&
           !a.completed &&
           (a.type === "ban" || a.type === "pick")
-      ) ?? null,
-    [allActions, localCellId]
-  );
+      );
+      if (inGroup) return inGroup;
+    }
+
+    // 3. Blind Pick / Custom simultaneous picks when session.actions is empty
+    if (allActions.length === 0 && !localChampionLocked && !isFinalization) {
+      return {
+        id: 0,
+        actorCellId: localCellId,
+        championId: localMember?.championId ?? 0,
+        completed: false,
+        isAllyAction: true,
+        isInProgress: true,
+        type: "pick",
+      };
+    }
+
+    return null;
+  }, [
+    champSelect,
+    allActions,
+    localCellId,
+    firstUncompletedGroup,
+    localChampionLocked,
+    isFinalization,
+    localMember?.championId,
+  ]);
 
   const planningPickAction = useMemo(
     () =>
       allActions.find(
         (a) =>
-          a.actorCellId === localCellId &&
+          Number(a.actorCellId) === localCellId &&
           !a.completed &&
           a.type === "pick"
       ) ?? null,
     [allActions, localCellId]
   );
 
-  // Sync local selection when active action changes
+  // Sync local selection ONLY when switching to a new action turn (never wipe user's tap back to 0!)
   const activeActionKey = activeLocalAction
     ? `${activeLocalAction.id}:${activeLocalAction.type}`
-    : "none";
+    : isPlanning
+      ? "planning"
+      : "none";
   useEffect(() => {
-    if (activeLocalAction) {
-      setLocalSelectedChampId(activeLocalAction.championId || 0);
-    } else if (champSelect?.timer.phase === "PLANNING" && localMember) {
-      setLocalSelectedChampId(localMember.championPickIntent || 0);
+    const keyChanged = prevActionKeyRef.current !== activeActionKey;
+    prevActionKeyRef.current = activeActionKey;
+
+    if (keyChanged) {
+      setSubmittingCta(false);
+      if (activeLocalAction) {
+        setLocalSelectedChampId(activeLocalAction.championId || 0);
+      } else if (isPlanning && localMember) {
+        setLocalSelectedChampId(localMember.championPickIntent || 0);
+      } else {
+        setLocalSelectedChampId(0);
+      }
+      return;
+    }
+
+    // Same action turn: adopt non-zero server championId if user hasn't picked one yet
+    if (activeLocalAction && activeLocalAction.championId > 0) {
+      setLocalSelectedChampId((prev) =>
+        prev > 0 ? prev : activeLocalAction.championId
+      );
+    } else if (isPlanning && localMember && localMember.championPickIntent > 0) {
+      setLocalSelectedChampId((prev) =>
+        prev > 0 ? prev : localMember.championPickIntent
+      );
     }
   }, [
     activeActionKey,
-    activeLocalAction?.championId,
-    champSelect?.timer.phase,
-    localMember?.championPickIntent,
+    activeLocalAction,
+    isPlanning,
+    localMember,
   ]);
 
-  // Active actor cell IDs for glowing turn ring
+  // Active actor cell IDs for subtle turn ring
   const activeActionByCell = useMemo(() => {
     const map = new Map<number, ChampSelectAction>();
     for (const action of allActions) {
       if (action.isInProgress && !action.completed) {
-        map.set(action.actorCellId, action);
+        map.set(Number(action.actorCellId), action);
+      }
+    }
+    if (firstUncompletedGroup) {
+      for (const action of firstUncompletedGroup) {
+        if (!action.completed && (action.type === "ban" || action.type === "pick")) {
+          if (!map.has(Number(action.actorCellId))) {
+            map.set(Number(action.actorCellId), action);
+          }
+        }
       }
     }
     return map;
-  }, [allActions]);
+  }, [allActions, firstUncompletedGroup]);
+
+  const isSimultaneousBanWave = useMemo(() => {
+    let activeBans = 0;
+    for (const action of activeActionByCell.values()) {
+      if (action.type === "ban") activeBans++;
+    }
+    return activeBans > 2;
+  }, [activeActionByCell]);
 
   // Bans (5 Ally + 5 Enemy) with player attribution so users clearly see who banned whom
   const { allyBanSlots, enemyBanSlots, bannedIds } = useMemo(() => {
@@ -702,24 +831,20 @@ export function ChampSelectScreen({
 
   const isBanTurn = activeLocalAction?.type === "ban";
   const isPickTurn = activeLocalAction?.type === "pick";
-  const isFinalization =
-    champSelect?.timer.phase === "FINALIZATION" ||
-    champSelect?.timer.phase === "GAME_STARTING";
-  const isPlanning = champSelect?.timer.phase === "PLANNING";
 
-  // Phase banner metadata
+  // Phase banner metadata (calm League Blue for allies & your pick, soft rose for enemy)
   const phaseBannerInfo = useMemo(() => {
     if (isBanTurn) {
       return {
         title: "YOUR TURN TO BAN",
-        accent: HEXTECH.crimson,
+        accent: TINT.enemyRose,
         isMyTurn: true,
       };
     }
     if (isPickTurn) {
       return {
         title: "YOUR TURN TO PICK",
-        accent: HEXTECH.cyan,
+        accent: TINT.allyBlueLight,
         isMyTurn: true,
       };
     }
@@ -733,36 +858,36 @@ export function ChampSelectScreen({
     if (isFinalization) {
       return {
         title: "LOCKED IN — CUSTOMIZE LOADOUT",
-        accent: HEXTECH.green,
-        isMyTurn: false,
-      };
-    }
-    const anyAllyActive = allActions.some(
-      (a) => a.isInProgress && !a.completed && a.isAllyAction
-    );
-    if (anyAllyActive) {
-      return {
-        title: "ALLY PICKING...",
         accent: HEXTECH.cyan,
         isMyTurn: false,
       };
     }
-    const anyEnemyActive = allActions.some(
-      (a) => a.isInProgress && !a.completed && !a.isAllyAction
+    const anyAllyActive = Array.from(activeActionByCell.values()).some(
+      (a) => a.isAllyAction
+    );
+    if (anyAllyActive) {
+      return {
+        title: "ALLY PICKING...",
+        accent: TINT.allyBlueLight,
+        isMyTurn: false,
+      };
+    }
+    const anyEnemyActive = Array.from(activeActionByCell.values()).some(
+      (a) => !a.isAllyAction
     );
     if (anyEnemyActive) {
       return {
         title: "ENEMY PICKING...",
-        accent: HEXTECH.crimson,
+        accent: TINT.enemyRose,
         isMyTurn: false,
       };
     }
     return {
-      title: "ALLY PICKING...",
+      title: "CHAMPION SELECT",
       accent: HEXTECH.gold,
       isMyTurn: false,
     };
-  }, [isBanTurn, isPickTurn, isPlanning, isFinalization, allActions]);
+  }, [isBanTurn, isPickTurn, isPlanning, isFinalization, activeActionByCell]);
 
   // Searchable, role-filtered champion list prioritizing bannable/pickable pools
   const filteredChampions = useMemo<ChampionMetadata[]>(() => {
@@ -839,10 +964,6 @@ export function ChampSelectScreen({
     (effectiveSelectedChampId > 0
       ? `Champion #${effectiveSelectedChampId}`
       : "");
-
-  const localChampionLocked = Boolean(
-    localMember && localMember.championId > 0
-  );
 
   // Active Rune Page for Loadout Dock
   const activeRunePage = useMemo(() => {
@@ -983,10 +1104,19 @@ export function ChampSelectScreen({
     (champSelect.benchEnabled ? "ARAM" : "CLASSIC");
   const resolvedMapId =
     lobby?.gameConfig.mapId ?? (champSelect.benchEnabled ? 12 : 11);
+  // Resolve the champion the user is PICKING or LOCKED IN (never the champion they're banning)
   const currentChampionId =
     (localMember?.championId ?? 0) > 0
       ? (localMember?.championId ?? 0)
-      : effectiveSelectedChampId;
+      : !isBanTurn && localSelectedChampId > 0
+        ? localSelectedChampId
+        : (planningPickAction?.championId ?? 0) > 0
+          ? (planningPickAction?.championId ?? 0)
+          : (localMember?.championPickIntent ?? 0) > 0
+            ? (localMember?.championPickIntent ?? 0)
+            : !isBanTurn
+              ? effectiveSelectedChampId
+              : 0;
   const currentWardSkinId =
     localMember && localMember.wardSkinId > 0
       ? localMember.wardSkinId
@@ -1027,10 +1157,12 @@ export function ChampSelectScreen({
     index: number,
     isAlly: boolean
   ) => {
-    const isMe = isAlly && member.cellId === localCellId;
-    const cellActiveAction = activeActionByCell.get(member.cellId);
+    const isMe = isAlly && Number(member.cellId) === localCellId;
+    const cellActiveAction = activeActionByCell.get(Number(member.cellId));
     const isCellActive = Boolean(cellActiveAction);
     const isBanningCell = cellActiveAction?.type === "ban";
+    // During simultaneous 10-ban phase, only highlight YOU subtly so 10 circles never glare at once
+    const showTurnRing = isCellActive && (!isSimultaneousBanWave || isMe);
 
     const lockedChampId = member.championId > 0 ? member.championId : 0;
     const hoveredChampId =
@@ -1051,75 +1183,45 @@ export function ChampSelectScreen({
       (isAlly ? `Ally ${index + 1}` : `Enemy ${index + 1}`);
     const cellSwaps = isAlly && !isMe ? (swapsByCell.get(member.cellId) ?? []) : [];
 
-    const activeAccentColor = isBanningCell ? HEXTECH.crimson : HEXTECH.cyan;
+    // Calm League Blue for Allies, gentle neutral/gold for self, subtle slate-rose for Enemy
+    const activeAccentColor = isAlly
+      ? isMe
+        ? HEXTECH.gold
+        : TINT.allyBlueLight
+      : TINT.enemyRose;
 
     const avatarNode = (
       <View style={styles.avatarRingStage}>
-        {/* Animated Glowing Active-Turn Circular Ring */}
-        {isCellActive ? (
+        {showTurnRing ? (
           <View
             testID={`active-turn-ring-${member.cellId}`}
             pointerEvents="none"
             style={[
               styles.activeTurnRingWrap,
-              isBanningCell
-                ? styles.activeTurnRingBanFallback
-                : styles.activeTurnRingPickFallback,
+              isAlly
+                ? styles.activeTurnRingAllySubtle
+                : styles.activeTurnRingEnemySubtle,
             ]}
-          >
-            {Platform.OS === "web" ? (
-              <>
-                {/* Soft pulsing outer halo */}
-                <div
-                  aria-hidden="true"
-                  className="riftlink-turn-glow"
-                  style={{
-                    position: "absolute",
-                    inset: -3,
-                    borderRadius: "50%",
-                    boxShadow: isBanningCell
-                      ? "0 0 14px 3px rgba(232, 64, 87, 0.72), 0 0 6px 1px rgba(200, 170, 110, 0.55)"
-                      : "0 0 14px 3px rgba(10, 200, 185, 0.72), 0 0 6px 1px rgba(200, 170, 110, 0.55)",
-                    pointerEvents: "none",
-                  }}
-                />
-                {/* Rotating luminous conic-gradient ring */}
-                <div
-                  aria-hidden="true"
-                  className="riftlink-turn-spin"
-                  style={{
-                    position: "absolute",
-                    inset: 0,
-                    borderRadius: "50%",
-                    background: isBanningCell
-                      ? "conic-gradient(from 0deg, #E84057 0%, #C8AA6E 36%, rgba(232, 64, 87, 0.25) 62%, #E84057 100%)"
-                      : "conic-gradient(from 0deg, #0AC8B9 0%, #C8AA6E 36%, rgba(10, 200, 185, 0.25) 62%, #0AC8B9 100%)",
-                    pointerEvents: "none",
-                  }}
-                />
-              </>
-            ) : null}
-          </View>
+          />
         ) : null}
 
-        {/* Circular Champion Portrait */}
         <View
           style={[
             styles.portraitCircle,
+            isAlly && styles.portraitCircleAlly,
             isMe && styles.portraitCircleSelf,
-            isCellActive && styles.portraitCircleActiveInner,
           ]}
         >
           {displayChampId > 0 ? (
             <CdnImage
               source={service.getChampionIconUrl(displayChampId)}
-              size={38}
-              borderRadius={19}
+              size={34}
+              borderRadius={17}
               alt={champMeta?.name ?? `Champion ${displayChampId}`}
             />
           ) : (
             <View style={styles.emptyPortraitCircle}>
-              <Swords size={14} color={HEXTECH.textMuted} />
+              <Swords size={13} color={HEXTECH.textMuted} />
             </View>
           )}
         </View>
@@ -1142,7 +1244,8 @@ export function ChampSelectScreen({
           {member.assignedPosition ? (
             <CdnImage
               source={service.getPositionIconUrl(member.assignedPosition)}
-              size={13}
+              size={12}
+              transparentBg
               resizeMode="contain"
               alt={member.assignedPosition}
             />
@@ -1160,38 +1263,47 @@ export function ChampSelectScreen({
           </Text>
         </View>
 
-        <Text
+        <View
           style={[
-            styles.teamChampSubtitle,
-            !isAlly && styles.teamTextRight,
-            isCellActive && { color: activeAccentColor, fontWeight: "800" },
+            styles.teamMetaRow,
+            !isAlly && styles.teamMetaRowEnemy,
           ]}
-          numberOfLines={1}
         >
-          {isCellActive
-            ? isBanningCell
-              ? "Banning..."
-              : "Picking..."
-            : champMeta?.name ??
-              (lockedChampId > 0 ? `#${lockedChampId}` : "Pending")}
-        </Text>
+          <Text
+            style={[
+              styles.teamChampSubtitle,
+              !isAlly && styles.teamTextRight,
+              showTurnRing && { color: activeAccentColor, fontWeight: "700" },
+            ]}
+            numberOfLines={1}
+          >
+            {isCellActive
+              ? isBanningCell
+                ? isMe
+                  ? "Choose a ban"
+                  : "Banning"
+                : "Picking..."
+              : champMeta?.name ??
+                (lockedChampId > 0 ? `#${lockedChampId}` : "Pending")}
+          </Text>
 
-        {isAlly ? (
-          <View style={styles.miniSpellsRow}>
-            <CdnImage
-              source={service.getSummonerSpellIconUrl(member.spell1Id)}
-              size={15}
-              borderRadius={3}
-              alt="Spell 1"
-            />
-            <CdnImage
-              source={service.getSummonerSpellIconUrl(member.spell2Id)}
-              size={15}
-              borderRadius={3}
-              alt="Spell 2"
-            />
-          </View>
-        ) : null}
+          {isAlly ? (
+            <View style={styles.miniSpellsRow}>
+              <CdnImage
+                source={service.getSummonerSpellIconUrl(member.spell1Id)}
+                size={13}
+                borderRadius={3}
+                alt="Spell 1"
+              />
+              <CdnImage
+                source={service.getSummonerSpellIconUrl(member.spell2Id)}
+                size={13}
+                borderRadius={3}
+                alt="Spell 2"
+              />
+            </View>
+          ) : null}
+        </View>
       </View>
     );
 
@@ -1201,16 +1313,44 @@ export function ChampSelectScreen({
         testID={`draft-cell-${isAlly ? "ally" : "enemy"}-${member.cellId}`}
         style={[
           styles.teamCard,
+          isAlly && styles.teamCardAlly,
           isMe && styles.teamCardSelf,
-          isCellActive && { borderColor: activeAccentColor },
+          showTurnRing &&
+            !isMe && {
+              borderColor: isAlly
+                ? TINT.allyBlueBorder
+                : "rgba(248, 113, 113, 0.45)",
+            },
         ]}
       >
-        {/* Facing-Each-Other Symmetry: Ally [Avatar][Info], Enemy [Info][Avatar] */}
         <View style={styles.teamCardMainRow}>
           {isAlly ? (
             <>
               {avatarNode}
               {infoNode}
+              {!isMe ? (
+                <Pressable
+                  testID={`ally-actions-btn-${member.cellId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Swap or report ${baseName}`}
+                  onPress={() => setAllyActionsTarget(member)}
+                  style={({ pressed }: { pressed: boolean }) => [
+                    styles.compactAllyActionBtn,
+                    cellSwaps.some((s) => s.swap.state === "SENT") &&
+                      styles.compactAllyActionBtnSent,
+                    pressed && styles.quickSwapBtnPressed,
+                  ]}
+                >
+                  <ArrowLeftRight
+                    size={12}
+                    color={
+                      cellSwaps.some((s) => s.swap.state === "SENT")
+                        ? HEXTECH.amber
+                        : TINT.allyBlueLight
+                    }
+                  />
+                </Pressable>
+              ) : null}
             </>
           ) : (
             <>
@@ -1219,66 +1359,6 @@ export function ChampSelectScreen({
             </>
           )}
         </View>
-
-        {/* Ally Quick Actions: Swaps & Report */}
-        {isAlly && !isMe ? (
-          <View style={styles.allyQuickActionsRow}>
-            {cellSwaps.map(({ kind, swap }) => {
-              const isSent = swap.state === "SENT";
-              return (
-                <Pressable
-                  key={`${kind}-${swap.id}`}
-                  testID={`swap-${kind}-${swap.id}`}
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    isSent
-                      ? `Cancel ${getSwapTypeLabel(kind)}`
-                      : `Request ${getSwapTypeLabel(kind)}`
-                  }
-                  onPress={() => {
-                    void handleChampSelectSwap(
-                      kind,
-                      swap.id,
-                      isSent ? "cancel" : "request"
-                    );
-                  }}
-                  style={({ pressed }: { pressed: boolean }) => [
-                    styles.quickSwapBtn,
-                    isSent && styles.quickSwapBtnSent,
-                    pressed && styles.quickSwapBtnPressed,
-                  ]}
-                >
-                  <ArrowLeftRight
-                    size={10}
-                    color={isSent ? HEXTECH.amber : HEXTECH.cyan}
-                  />
-                  <Text
-                    style={[
-                      styles.quickSwapText,
-                      isSent && { color: HEXTECH.amber },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {isSent ? "Cancel" : getSwapShortLabel(kind)}
-                  </Text>
-                </Pressable>
-              );
-            })}
-
-            <Pressable
-              testID={`report-ally-${member.cellId}`}
-              accessibilityRole="button"
-              accessibilityLabel={`Report ${baseName}`}
-              onPress={() => handleOpenReport(member)}
-              style={({ pressed }: { pressed: boolean }) => [
-                styles.reportIconBtn,
-                pressed && styles.reportIconBtnPressed,
-              ]}
-            >
-              <Flag size={11} color={HEXTECH.textMuted} />
-            </Pressable>
-          </View>
-        ) : null}
       </View>
     );
   };
@@ -1300,10 +1380,10 @@ export function ChampSelectScreen({
         contentContainerStyle={styles.arenaScrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Clear, Attributed 5v5 Bans Header Strip */}
+        {/* Compact, Clear & Attributed 5v5 Bans Strip */}
         <View testID="champ-select-bans-strip" style={styles.bansStrip}>
           <View style={styles.bansSide}>
-            <Text style={styles.bansLabelAlly}>YOUR TEAM BANS</Text>
+            <Text style={styles.bansLabelAlly}>ALLY BANS</Text>
             <View style={styles.bansSlotsRow}>
               {allyBanSlots.map((slot) => {
                 const bannedChamp =
@@ -1323,24 +1403,21 @@ export function ChampSelectScreen({
                       style={[
                         styles.banSquare,
                         slot.championId > 0 && styles.banSquareFilledAlly,
-                        slot.isInProgress && styles.banSquareActive,
                       ]}
                     >
                       {slot.championId > 0 ? (
                         <>
                           <CdnImage
                             source={service.getChampionIconUrl(slot.championId)}
-                            size={38}
-                            borderRadius={6}
+                            size={28}
+                            borderRadius={5}
                             alt={bannedChamp?.name ?? `Ban ${slot.championId}`}
                           />
                           <View pointerEvents="none" style={styles.banCornerBadge}>
-                            <Ban size={8} color="#FFFFFF" />
+                            <Ban size={7} color="#FFFFFF" />
                           </View>
                         </>
-                      ) : (
-                        <Ban size={12} color={HEXTECH.border} />
-                      )}
+                      ) : null}
                     </View>
                     <Text
                       style={[
@@ -1357,8 +1434,10 @@ export function ChampSelectScreen({
             </View>
           </View>
 
+          <View style={styles.bansCenterDivider} />
+
           <View style={[styles.bansSide, styles.bansSideRight]}>
-            <Text style={styles.bansLabelEnemy}>ENEMY TEAM BANS</Text>
+            <Text style={styles.bansLabelEnemy}>ENEMY BANS</Text>
             <View style={styles.bansSlotsRow}>
               {enemyBanSlots.map((slot) => {
                 const bannedChamp =
@@ -1378,24 +1457,21 @@ export function ChampSelectScreen({
                       style={[
                         styles.banSquare,
                         slot.championId > 0 && styles.banSquareFilled,
-                        slot.isInProgress && styles.banSquareActive,
                       ]}
                     >
                       {slot.championId > 0 ? (
                         <>
                           <CdnImage
                             source={service.getChampionIconUrl(slot.championId)}
-                            size={38}
-                            borderRadius={6}
+                            size={28}
+                            borderRadius={5}
                             alt={bannedChamp?.name ?? `Ban ${slot.championId}`}
                           />
                           <View pointerEvents="none" style={styles.banCornerBadge}>
-                            <Ban size={8} color="#FFFFFF" />
+                            <Ban size={7} color="#FFFFFF" />
                           </View>
                         </>
-                      ) : (
-                        <Ban size={12} color={HEXTECH.border} />
-                      )}
+                      ) : null}
                     </View>
                     <Text style={styles.banBannerLabel} numberOfLines={1}>
                       {slot.bannerLabel}
@@ -1914,19 +1990,19 @@ export function ChampSelectScreen({
           {submittingCta ? (
             <ActivityIndicator
               size="small"
-              color={isPickTurn ? HEXTECH.bg : HEXTECH.goldLight}
+              color={HEXTECH.goldLight}
             />
           ) : isBanTurn ? (
             <Ban size={20} color={HEXTECH.goldLight} />
           ) : isPickTurn ? (
-            <Lock size={20} color={HEXTECH.bg} />
+            <Lock size={20} color="#FFFFFF" />
           ) : (
             <Sparkles size={18} color={HEXTECH.gold} />
           )}
           <Text
             style={[
               styles.primaryCtaText,
-              isPickTurn && styles.primaryCtaTextDark,
+              isPickTurn && styles.primaryCtaTextBright,
               !isBanTurn && !isPickTurn && styles.primaryCtaTextMuted,
             ]}
             numberOfLines={1}
@@ -2050,6 +2126,79 @@ export function ChampSelectScreen({
             </Pressable>
           </View>
         </View>
+      </BottomSheet>
+
+      {/* 5.5 Teammate Quick Actions Sheet (Swaps & Report) */}
+      <BottomSheet
+        visible={allyActionsTarget !== null}
+        onClose={() => setAllyActionsTarget(null)}
+        title={
+          allyActionsTarget
+            ? allyActionsTarget.gameName ||
+              allyActionsTarget.displayName ||
+              `Ally #${allyActionsTarget.cellId + 1}`
+            : "Teammate"
+        }
+        subtitle="Swap pick order, lane, champion, or report"
+        testID="ally-actions-sheet"
+      >
+        {allyActionsTarget ? (
+          <View style={styles.allyActionsSheetBody}>
+            {(swapsByCell.get(allyActionsTarget.cellId) ?? []).map(
+              ({ kind, swap }) => {
+                const isSent = swap.state === "SENT";
+                return (
+                  <Pressable
+                    key={`${kind}-${swap.id}`}
+                    testID={`swap-${kind}-${swap.id}`}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      void handleChampSelectSwap(
+                        kind,
+                        swap.id,
+                        isSent ? "cancel" : "request"
+                      );
+                      setAllyActionsTarget(null);
+                    }}
+                    style={({ pressed }: { pressed: boolean }) => [
+                      styles.allySheetBtn,
+                      pressed && styles.quickSwapBtnPressed,
+                    ]}
+                  >
+                    <ArrowLeftRight
+                      size={16}
+                      color={isSent ? HEXTECH.amber : TINT.allyBlueLight}
+                    />
+                    <Text style={styles.allySheetBtnText}>
+                      {isSent
+                        ? `Cancel ${getSwapTypeLabel(kind)}`
+                        : `Request ${getSwapTypeLabel(kind)}`}
+                    </Text>
+                  </Pressable>
+                );
+              }
+            )}
+
+            <Pressable
+              testID={`report-ally-${allyActionsTarget.cellId}`}
+              accessibilityRole="button"
+              onPress={() => {
+                const target = allyActionsTarget;
+                setAllyActionsTarget(null);
+                handleOpenReport(target);
+              }}
+              style={({ pressed }: { pressed: boolean }) => [
+                styles.allySheetBtnDanger,
+                pressed && styles.quickSwapBtnPressed,
+              ]}
+            >
+              <Flag size={15} color={TINT.enemyRose} />
+              <Text style={styles.allySheetBtnDangerText}>
+                Report Player
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
       </BottomSheet>
 
       {/* 6. Report Player Bottom Sheet */}
@@ -2262,89 +2411,91 @@ const styles = StyleSheet.create({
     gap: 10,
   },
 
-  // 5v5 Bans Header Strip
+  // Compact 5v5 Bans Strip
   bansStrip: {
-    flexDirection: "column",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     backgroundColor: TINT.cardGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: HEXTECH.border,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 6,
   },
   bansSide: {
-    width: "100%",
-    gap: 5,
+    flex: 1,
+    gap: 4,
   },
   bansSideRight: {
-    alignItems: "flex-start",
-    paddingTop: 6,
-    borderTopWidth: 1,
-    borderTopColor: "rgba(30, 45, 69, 0.7)",
+    alignItems: "flex-end",
+  },
+  bansCenterDivider: {
+    width: 1,
+    alignSelf: "stretch",
+    backgroundColor: "rgba(148, 163, 184, 0.2)",
+    marginVertical: 2,
   },
   bansLabelAlly: {
-    color: HEXTECH.cyan,
-    fontSize: 9.5,
+    color: TINT.allyBlueLight,
+    fontSize: 8.5,
     fontWeight: "800",
-    letterSpacing: 1.1,
+    letterSpacing: 0.9,
   },
   bansLabelEnemy: {
-    color: HEXTECH.crimson,
-    fontSize: 9.5,
+    color: TINT.enemyRose,
+    fontSize: 8.5,
     fontWeight: "800",
-    letterSpacing: 1.1,
+    letterSpacing: 0.9,
   },
   bansSlotsRow: {
     flexDirection: "row",
     justifyContent: "space-between",
-    gap: 6,
+    gap: 3,
     width: "100%",
   },
   banSlotCol: {
     flex: 1,
     alignItems: "center",
-    gap: 3,
+    gap: 2,
   },
   banSquare: {
-    width: 40,
-    height: 40,
-    borderRadius: 7,
+    width: 30,
+    height: 30,
+    borderRadius: 5,
     backgroundColor: TINT.bgSlot,
-    borderWidth: 1.5,
-    borderColor: HEXTECH.border,
+    borderWidth: 1,
+    borderColor: "#1B2A40",
     overflow: "hidden",
     position: "relative",
     alignItems: "center",
     justifyContent: "center",
   },
   banSquareFilled: {
-    borderColor: HEXTECH.crimson,
+    borderColor: "rgba(248, 113, 113, 0.7)",
   },
   banSquareFilledAlly: {
-    borderColor: "rgba(10, 200, 185, 0.85)",
-  },
-  banSquareActive: {
-    borderColor: HEXTECH.gold,
+    borderColor: TINT.allyBlueBorder,
   },
   banCornerBadge: {
     position: "absolute",
     bottom: 1,
     right: 1,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: HEXTECH.crimson,
-    borderWidth: 1.2,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    backgroundColor: TINT.banBtnBg,
+    borderWidth: 1,
     borderColor: HEXTECH.bg,
     alignItems: "center",
     justifyContent: "center",
   },
   banBannerLabel: {
-    color: HEXTECH.textSecondary,
-    fontSize: 9.5,
-    fontWeight: "700",
-    maxWidth: 56,
+    color: HEXTECH.textMuted,
+    fontSize: 8.5,
+    fontWeight: "600",
+    maxWidth: 34,
     textAlign: "center",
   },
   banBannerLabelSelf: {
@@ -2356,86 +2507,89 @@ const styles = StyleSheet.create({
   draftBoard: {
     flexDirection: "row",
     alignItems: "stretch",
-    gap: 4,
+    gap: 5,
   },
   teamColumn: {
     flex: 1,
     backgroundColor: TINT.cardGlass,
     borderRadius: RADIUS.md,
     borderWidth: 1,
-    padding: 6,
-    gap: 6,
+    padding: 5,
+    gap: 5,
   },
   allyColumn: {
-    borderColor: "rgba(10, 200, 185, 0.4)",
+    borderColor: TINT.allyBlueBorder,
   },
   enemyColumn: {
-    borderColor: "rgba(232, 64, 87, 0.4)",
+    borderColor: TINT.enemySlateBorder,
   },
   allyColumnHeader: {
-    color: HEXTECH.cyan,
-    fontSize: 10,
+    color: TINT.allyBlueLight,
+    fontSize: 9.5,
     fontWeight: "800",
     letterSpacing: 1,
-    paddingHorizontal: 2,
+    paddingHorizontal: 3,
   },
   enemyColumnHeader: {
-    color: HEXTECH.crimson,
-    fontSize: 10,
+    color: TINT.enemyRose,
+    fontSize: 9.5,
     fontWeight: "800",
     letterSpacing: 1,
-    paddingHorizontal: 2,
+    paddingHorizontal: 3,
     textAlign: "right",
   },
   centerVsDivider: {
-    width: 22,
+    width: 18,
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 14,
+    paddingVertical: 12,
   },
   centerDividerLine: {
     flex: 1,
     width: 1,
-    backgroundColor: "rgba(200, 170, 110, 0.28)",
+    backgroundColor: "rgba(148, 163, 184, 0.22)",
   },
   centerVsPill: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
     backgroundColor: TINT.cardGlass,
     borderWidth: 1,
-    borderColor: HEXTECH.borderGold,
+    borderColor: HEXTECH.border,
     alignItems: "center",
     justifyContent: "center",
     marginVertical: 4,
   },
   centerVsText: {
-    color: HEXTECH.gold,
-    fontSize: 8,
+    color: HEXTECH.textSecondary,
+    fontSize: 7.5,
     fontWeight: "900",
-    letterSpacing: 0.4,
   },
   teamCard: {
     backgroundColor: TINT.elevatedGlass,
-    borderRadius: RADIUS.md,
+    borderRadius: 9,
     borderWidth: 1,
-    borderColor: HEXTECH.border,
-    padding: 6,
-    gap: 5,
+    borderColor: "#1B2A40",
+    paddingHorizontal: 6,
+    paddingVertical: 5,
     position: "relative",
+  },
+  teamCardAlly: {
+    backgroundColor: "rgba(16, 33, 62, 0.86)",
+    borderColor: "rgba(59, 130, 246, 0.24)",
   },
   teamCardSelf: {
     borderColor: HEXTECH.gold,
-    backgroundColor: "rgba(17, 36, 64, 0.94)",
+    backgroundColor: "rgba(23, 47, 86, 0.94)",
   },
   teamCardMainRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
+    gap: 6,
   },
   avatarRingStage: {
-    width: 46,
-    height: 46,
+    width: 38,
+    height: 38,
     alignItems: "center",
     justifyContent: "center",
     position: "relative",
@@ -2446,41 +2600,38 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    borderRadius: 23,
+    borderRadius: 19,
   },
-  activeTurnRingPickFallback: {
-    borderWidth: 2.5,
-    borderColor: HEXTECH.cyan,
-    backgroundColor: "rgba(10, 200, 185, 0.16)",
+  activeTurnRingAllySubtle: {
+    borderWidth: 2,
+    borderColor: TINT.allyBlueLight,
   },
-  activeTurnRingBanFallback: {
-    borderWidth: 2.5,
-    borderColor: HEXTECH.crimson,
-    backgroundColor: "rgba(232, 64, 87, 0.18)",
+  activeTurnRingEnemySubtle: {
+    borderWidth: 1.8,
+    borderColor: TINT.enemyRose,
   },
   portraitCircle: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     position: "relative",
     overflow: "hidden",
     backgroundColor: HEXTECH.bg,
-    borderWidth: 1.5,
+    borderWidth: 1.2,
     borderColor: HEXTECH.border,
     alignItems: "center",
     justifyContent: "center",
   },
+  portraitCircleAlly: {
+    borderColor: "rgba(96, 165, 250, 0.45)",
+  },
   portraitCircleSelf: {
     borderColor: HEXTECH.gold,
   },
-  portraitCircleActiveInner: {
-    borderWidth: 2,
-    borderColor: HEXTECH.bg,
-  },
   emptyPortraitCircle: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     backgroundColor: TINT.bgSlot,
     alignItems: "center",
     justifyContent: "center",
@@ -2501,9 +2652,17 @@ const styles = StyleSheet.create({
   teamNameRowEnemy: {
     flexDirection: "row-reverse",
   },
+  teamMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  teamMetaRowEnemy: {
+    flexDirection: "row-reverse",
+  },
   teamPlayerName: {
     color: HEXTECH.text,
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: "700",
     flexShrink: 1,
   },
@@ -2515,14 +2674,65 @@ const styles = StyleSheet.create({
   },
   teamChampSubtitle: {
     color: HEXTECH.textSecondary,
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: "600",
+    flexShrink: 1,
   },
   miniSpellsRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 3,
-    marginTop: 1,
+    gap: 2,
+  },
+  compactAllyActionBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    backgroundColor: TINT.allyBlueSoft,
+    borderWidth: 1,
+    borderColor: "rgba(96, 165, 250, 0.3)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  compactAllyActionBtnSent: {
+    backgroundColor: TINT.amberSoft,
+    borderColor: HEXTECH.amber,
+  },
+  allyActionsSheetBody: {
+    gap: 8,
+    paddingBottom: 10,
+  },
+  allySheetBtn: {
+    minHeight: TOUCH_TARGET.min,
+    borderRadius: 12,
+    backgroundColor: "rgba(15, 31, 56, 0.9)",
+    borderWidth: 1,
+    borderColor: TINT.allyBlueBorder,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 14,
+  },
+  allySheetBtnText: {
+    color: HEXTECH.goldLight,
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  allySheetBtnDanger: {
+    minHeight: TOUCH_TARGET.min,
+    borderRadius: 12,
+    backgroundColor: TINT.enemyRoseSoft,
+    borderWidth: 1,
+    borderColor: "rgba(248, 113, 113, 0.35)",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 14,
+    marginTop: 4,
+  },
+  allySheetBtnDangerText: {
+    color: TINT.enemyRose,
+    fontSize: 14,
+    fontWeight: "700",
   },
   allyQuickActionsRow: {
     flexDirection: "row",
@@ -2983,12 +3193,12 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   primaryCtaBan: {
-    backgroundColor: HEXTECH.crimson,
-    borderColor: HEXTECH.gold,
+    backgroundColor: TINT.banBtnBg,
+    borderColor: "rgba(248, 113, 113, 0.45)",
   },
   primaryCtaPick: {
-    backgroundColor: HEXTECH.cyan,
-    borderColor: HEXTECH.gold,
+    backgroundColor: TINT.allyBlue,
+    borderColor: TINT.allyBlueLight,
   },
   primaryCtaWaiting: {
     backgroundColor: HEXTECH.surfaceElevated,
@@ -3006,8 +3216,8 @@ const styles = StyleSheet.create({
     fontWeight: "900",
     letterSpacing: 1.2,
   },
-  primaryCtaTextDark: {
-    color: HEXTECH.bg,
+  primaryCtaTextBright: {
+    color: "#FFFFFF",
   },
   primaryCtaTextMuted: {
     color: HEXTECH.textSecondary,

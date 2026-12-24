@@ -1,9 +1,39 @@
-import React from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useEffect } from "react";
+import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { RefreshCw, Settings } from "lucide-react";
 import type { GameflowPhase } from "@riftlink/shared";
 import { useRiftStore } from "../state/store";
 import { HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
+
+const SYNC_PULSE_STYLE_ID = "riftlink-sync-pulse-css";
+
+function ensureSyncPulseCss(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById(SYNC_PULSE_STYLE_ID)) return;
+  const styleEl = document.createElement("style");
+  styleEl.id = SYNC_PULSE_STYLE_ID;
+  styleEl.textContent = `
+@keyframes riftlinkSyncPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(10, 200, 185, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(10, 200, 185, 0);
+  }
+}
+`;
+  document.head.appendChild(styleEl);
+}
+
+const WEB_SYNC_PULSE_STYLE: ViewStyle | undefined =
+  Platform.OS === "web"
+    ? ({
+        animationName: "riftlinkSyncPulse",
+        animationDuration: "1.6s",
+        animationTimingFunction: "ease-in-out",
+        animationIterationCount: "infinite",
+      } as unknown as ViewStyle)
+    : undefined;
 
 export interface ConnectionBarProps {
   onPressSettings?: () => void;
@@ -53,9 +83,15 @@ export const ConnectionBar: React.FC<ConnectionBarProps> = ({
   const isMockLcu = useRiftStore((s) => s.isMockLcu);
   const gameflowPhase = useRiftStore((s) => s.gameflowPhase);
   const isSyncing = useRiftStore((s) => s.isSyncing);
+  const syncPromptHighlighted = useRiftStore((s) => s.syncPromptHighlighted);
   const resyncFullState = useRiftStore((s) => s.resyncFullState);
 
+  useEffect(() => {
+    ensureSyncPulseCss();
+  }, []);
+
   const isOnline = connectionMode === "lan" || connectionMode === "relay";
+  const showSyncHighlight = isOnline && syncPromptHighlighted && !isSyncing;
 
   const status = (() => {
     if (isOnline && lcuConnected) {
@@ -113,21 +149,32 @@ export const ConnectionBar: React.FC<ConnectionBarProps> = ({
           <Pressable
             testID="connection-bar-resync-btn"
             accessibilityRole="button"
-            accessibilityLabel="Refresh state"
+            accessibilityLabel={
+              showSyncHighlight ? "Tap to sync with League" : "Refresh state"
+            }
             disabled={isSyncing}
             onPress={() => {
               void resyncFullState();
             }}
             style={({ pressed }: { pressed: boolean }) => [
               styles.iconButton,
+              showSyncHighlight && styles.syncButtonHighlighted,
+              showSyncHighlight && WEB_SYNC_PULSE_STYLE,
               isSyncing && styles.iconButtonDisabled,
               pressed && styles.iconButtonPressed,
             ]}
           >
             <RefreshCw
               size={15}
-              color={isSyncing ? HEXTECH.cyan : HEXTECH.gold}
+              color={
+                isSyncing || showSyncHighlight ? HEXTECH.cyan : HEXTECH.gold
+              }
             />
+            {showSyncHighlight ? (
+              <Text testID="connection-bar-sync-prompt" style={styles.syncPromptText}>
+                Sync
+              </Text>
+            ) : null}
           </Pressable>
         ) : null}
 
@@ -196,14 +243,29 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   iconButton: {
-    width: 36,
+    minWidth: 36,
     height: 36,
     borderRadius: RADIUS.sm,
     backgroundColor: HEXTECH.surfaceElevated,
     borderWidth: 1,
     borderColor: HEXTECH.border,
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    gap: 5,
+  },
+  syncButtonHighlighted: {
+    paddingHorizontal: 11,
+    borderRadius: RADIUS.pill,
+    backgroundColor: "rgba(10, 200, 185, 0.2)",
+    borderWidth: 1.5,
+    borderColor: HEXTECH.cyan,
+  },
+  syncPromptText: {
+    color: HEXTECH.goldLight,
+    fontSize: 12,
+    fontWeight: "800",
+    letterSpacing: 0.3,
   },
   iconButtonPressed: {
     backgroundColor: HEXTECH.surfaceHover,
