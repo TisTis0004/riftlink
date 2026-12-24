@@ -22,6 +22,7 @@ import {
   Snowflake,
   Sparkles,
   Swords,
+  Target,
   Trophy,
   UserMinus,
   UserPlus,
@@ -29,13 +30,17 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type {
-  Friend,
-  GameQueue,
-  LobbyInvitation,
-  LobbyMember,
-  PositionPreference,
-  ReceivedInvitation,
+import {
+  KNOWN_QUEUE_CATALOG,
+  PRACTICE_TOOL_QUEUE_ID,
+  filterAndNormalizeQueues,
+  getCleanQueueDisplayName,
+  type Friend,
+  type GameQueue,
+  type LobbyInvitation,
+  type LobbyMember,
+  type PositionPreference,
+  type ReceivedInvitation,
 } from "@riftlink/shared";
 import { HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
 import { useRiftStore } from "../state/store";
@@ -81,7 +86,7 @@ const COLORS = {
   textMuted: HEXTECH.textMuted,
 } as const;
 
-type PlayModeKey = "sr" | "aram" | "other";
+type PlayModeKey = "sr" | "aram" | "other" | "training";
 
 interface DisplayQueueItem {
   id: number;
@@ -151,6 +156,8 @@ const SELECTABLE_POSITIONS: ReadonlyArray<{
 ];
 
 function isCoopQueue(queue: GameQueue): boolean {
+  const known = KNOWN_QUEUE_CATALOG[queue.id];
+  if (known) return known.group === "coop";
   return (
     queue.category === "VersusAi" ||
     /co-?op|versus ai|\bai\b|intro bots|beginner bots|intermediate bots/i.test(
@@ -160,6 +167,8 @@ function isCoopQueue(queue: GameQueue): boolean {
 }
 
 function isAramQueue(queue: GameQueue): boolean {
+  const known = KNOWN_QUEUE_CATALOG[queue.id];
+  if (known) return known.group === "aram";
   return (
     !isCoopQueue(queue) &&
     (queue.id === 450 ||
@@ -169,9 +178,12 @@ function isAramQueue(queue: GameQueue): boolean {
 }
 
 function isSummonersRiftPvpQueue(queue: GameQueue): boolean {
+  const known = KNOWN_QUEUE_CATALOG[queue.id];
+  if (known) return known.group === "sr";
   if (isCoopQueue(queue) || isAramQueue(queue)) return false;
   const mode = queue.gameMode.toUpperCase();
   return (
+    queue.id === 480 ||
     queue.id === 490 ||
     queue.id === 430 ||
     queue.id === 400 ||
@@ -186,9 +198,16 @@ function toDisplayQueue(
   overrideTitle?: string,
   overrideSubtitle?: string
 ): DisplayQueueItem {
-  const title = overrideTitle || queue.name || queue.shortName || `Queue #${queue.id}`;
+  const known = KNOWN_QUEUE_CATALOG[queue.id];
+  const title =
+    overrideTitle ||
+    known?.title ||
+    queue.name ||
+    queue.shortName ||
+    getCleanQueueDisplayName(queue.id, queue);
   const rawDesc =
     overrideSubtitle ||
+    known?.subtitle ||
     (queue.description && queue.description.trim() !== title.trim()
       ? queue.description.trim()
       : formatGameModeLabel(queue.gameMode));
@@ -197,7 +216,7 @@ function toDisplayQueue(
       ? `${queue.numPlayersPerTeam}v${queue.numPlayersPerTeam}`
       : "5v5";
   const isRanked =
-    Boolean(queue.isRanked) ||
+    Boolean(queue.isRanked || known?.isRanked) ||
     queue.id === 420 ||
     queue.id === 440 ||
     /ranked/i.test(title);
@@ -262,6 +281,8 @@ function formatGameModeLabel(mode: string): string {
       return "Ultimate Spellbook";
     case "SWIFTPLAY":
       return "Swiftplay";
+    case "PRACTICETOOL":
+      return "Sandbox";
     default:
       return mode || "Special Mode";
   }
@@ -355,12 +376,25 @@ export function LobbyScreen(): React.JSX.Element {
   );
 
   const availableQueues = useMemo(() => {
-    const flagged = queues.filter((q) => q.queueAvailability === "Available");
-    return flagged.length > 0 ? flagged : queues;
+    return filterAndNormalizeQueues(queues);
   }, [queues]);
 
   // Step 2 queues organized cleanly in official League client hierarchy
   const modeQueues = useMemo<DisplayQueueItem[]>(() => {
+    if (selectedMode === "training") {
+      return [
+        {
+          id: PRACTICE_TOOL_QUEUE_ID,
+          title: "Practice Tool",
+          subtitle:
+            "Solo sandbox on Summoner's Rift — test champions, combos & builds",
+          teamSizeLabel: "1v1",
+          isRanked: false,
+          disabledOffline: !lcuConnected,
+        },
+      ];
+    }
+
     if (selectedMode === "sr") {
       if (availableQueues.length === 0) {
         return [...OFFLINE_SR_QUEUES];
@@ -371,74 +405,14 @@ export function LobbyScreen(): React.JSX.Element {
         return [...OFFLINE_SR_QUEUES];
       }
 
-      const byId = new Map<number, GameQueue>();
-      for (const q of srPool) byId.set(q.id, q);
-
-      const ordered: DisplayQueueItem[] = [];
-      const usedIds = new Set<number>();
-
-      // 1. Quickplay (490) or Blind Pick (430)
-      const quickOrBlind = byId.get(490) ?? byId.get(430);
-      if (quickOrBlind) {
-        usedIds.add(quickOrBlind.id);
-        ordered.push(
-          toDisplayQueue(
-            quickOrBlind,
-            quickOrBlind.id === 490 ? "Quickplay" : "Blind Pick",
-            quickOrBlind.id === 490
-              ? "Fast 5v5 Summoner's Rift — pick champs before queueing"
-              : "Classic 5v5 Blind Pick on Summoner's Rift"
-          )
-        );
-      }
-
-      // 2. Draft Pick (400)
-      const draft = byId.get(400);
-      if (draft) {
-        usedIds.add(draft.id);
-        ordered.push(
-          toDisplayQueue(
-            draft,
-            "Draft Pick",
-            "5v5 Normal Draft with bans and role selection"
-          )
-        );
-      }
-
-      // 3. Ranked Solo/Duo (420)
-      const soloDuo = byId.get(420);
-      if (soloDuo) {
-        usedIds.add(soloDuo.id);
-        ordered.push(
-          toDisplayQueue(
-            soloDuo,
-            "Ranked Solo/Duo",
-            "Competitive ranked ladder for solo or duo players"
-          )
-        );
-      }
-
-      // 4. Ranked Flex 5v5 (440)
-      const flex = byId.get(440);
-      if (flex) {
-        usedIds.add(flex.id);
-        ordered.push(
-          toDisplayQueue(
-            flex,
-            "Ranked Flex 5v5",
-            "Competitive 5v5 ranked queue for squads"
-          )
-        );
-      }
-
-      // Append any additional Summoner's Rift PvP queues dynamically returned by LCU
-      for (const q of srPool) {
-        if (!usedIds.has(q.id)) {
-          ordered.push(toDisplayQueue(q));
-        }
-      }
-
-      return ordered;
+      return [...srPool]
+        .sort((a, b) => {
+          const orderA = KNOWN_QUEUE_CATALOG[a.id]?.order ?? 99;
+          const orderB = KNOWN_QUEUE_CATALOG[b.id]?.order ?? 99;
+          if (orderA !== orderB) return orderA - orderB;
+          return a.name.localeCompare(b.name);
+        })
+        .map((q) => toDisplayQueue(q));
     }
 
     if (selectedMode === "aram") {
@@ -446,28 +420,32 @@ export function LobbyScreen(): React.JSX.Element {
       if (aramPool.length === 0) {
         return availableQueues.length === 0 ? [...OFFLINE_ARAM_QUEUES] : [];
       }
-      return aramPool.map((q) =>
-        toDisplayQueue(
-          q,
-          q.id === 450 ? "ARAM" : undefined,
-          q.id === 450 ? "5v5 All Random All Mid on Howling Abyss" : undefined
-        )
-      );
+      return [...aramPool]
+        .sort((a, b) => {
+          const orderA = KNOWN_QUEUE_CATALOG[a.id]?.order ?? 99;
+          const orderB = KNOWN_QUEUE_CATALOG[b.id]?.order ?? 99;
+          if (orderA !== orderB) return orderA - orderB;
+          return a.name.localeCompare(b.name);
+        })
+        .map((q) => toDisplayQueue(q));
     }
 
     // "other": Rotating/Featured modes (Arena, URF, etc.) + Co-op vs. AI
     const otherPool = availableQueues.filter(
       (q) => !isSummonersRiftPvpQueue(q) && !isAramQueue(q)
     );
-    return otherPool
+    return [...otherPool]
       .sort((a, b) => {
         const aCoop = isCoopQueue(a) ? 1 : 0;
         const bCoop = isCoopQueue(b) ? 1 : 0;
         if (aCoop !== bCoop) return aCoop - bCoop;
+        const orderA = KNOWN_QUEUE_CATALOG[a.id]?.order ?? 99;
+        const orderB = KNOWN_QUEUE_CATALOG[b.id]?.order ?? 99;
+        if (orderA !== orderB) return orderA - orderB;
         return (a.name || a.shortName).localeCompare(b.name || b.shortName);
       })
       .map((q) => toDisplayQueue(q));
-  }, [availableQueues, selectedMode]);
+  }, [availableQueues, lcuConnected, selectedMode]);
 
   const activeQueue = useMemo(() => {
     if (!lobby) return null;
@@ -571,19 +549,18 @@ export function LobbyScreen(): React.JSX.Element {
 
   const resolveQueueName = useCallback(
     (queueId: number, fallbackMode?: string): string => {
-      const found = queueMap.get(queueId);
-      if (found) {
-        return found.name || found.shortName;
-      }
-      if (fallbackMode) {
-        return formatGameModeLabel(fallbackMode);
-      }
-      return `Queue #${queueId}`;
+      const found = queueMap.get(queueId) ?? null;
+      return getCleanQueueDisplayName(queueId, found, fallbackMode);
     },
     [queueMap]
   );
 
   const localIsLeader = Boolean(lobby?.localMember?.isLeader);
+  const isPracticeOrCustom = Boolean(
+    lobby?.gameConfig?.isCustom ||
+      lobby?.gameConfig?.gameMode?.toUpperCase() === "PRACTICETOOL" ||
+      lobby?.gameConfig?.queueId === PRACTICE_TOOL_QUEUE_ID
+  );
 
   return (
     <View style={styles.container} testID="lobby-screen">
@@ -789,10 +766,50 @@ export function LobbyScreen(): React.JSX.Element {
                   ]}
                   numberOfLines={2}
                 >
-                  Other Modes
+                  Featured &amp; AI
                 </Text>
                 <Text style={styles.modeCardSub} numberOfLines={1}>
-                  Rotating &amp; Co-op
+                  Arena, URF &amp; Co-op
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setSelectedMode("training")}
+                style={({ pressed }: { pressed: boolean }) => [
+                  styles.modeCard,
+                  selectedMode === "training" && styles.modeCardActive,
+                  pressed && styles.pressed,
+                ]}
+                testID="mode-card-training"
+                accessibilityRole="tab"
+                accessibilityState={{ selected: selectedMode === "training" }}
+              >
+                <View
+                  style={[
+                    styles.modeIconWrap,
+                    selectedMode === "training" && styles.modeIconWrapActive,
+                  ]}
+                >
+                  <Target
+                    size={20}
+                    color={
+                      selectedMode === "training"
+                        ? COLORS.cyan
+                        : COLORS.textSecondary
+                    }
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.modeCardTitle,
+                    selectedMode === "training" && styles.modeCardTitleActive,
+                  ]}
+                  numberOfLines={2}
+                >
+                  Training
+                </Text>
+                <Text style={styles.modeCardSub} numberOfLines={1}>
+                  Practice Tool
                 </Text>
               </Pressable>
             </View>
@@ -1331,7 +1348,9 @@ export function LobbyScreen(): React.JSX.Element {
               ]}
               testID="find-match-btn"
               accessibilityRole="button"
-              accessibilityLabel="Find Match"
+              accessibilityLabel={
+                isPracticeOrCustom ? "Start Practice Tool" : "Find Match"
+              }
               accessibilityState={{ disabled: !lobby.canStartActivity }}
             >
               <Swords
@@ -1344,7 +1363,7 @@ export function LobbyScreen(): React.JSX.Element {
                   !lobby.canStartActivity && styles.findMatchBtnTextDisabled,
                 ]}
               >
-                FIND MATCH
+                {isPracticeOrCustom ? "START PRACTICE" : "FIND MATCH"}
               </Text>
             </Pressable>
           )}
@@ -1646,10 +1665,12 @@ const styles = StyleSheet.create({
   },
   modeStrip: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 10,
   },
   modeCard: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: "46%",
     backgroundColor: COLORS.bgSurface,
     borderWidth: 1,
     borderColor: COLORS.border,

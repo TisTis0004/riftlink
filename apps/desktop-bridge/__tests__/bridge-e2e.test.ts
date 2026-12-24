@@ -967,4 +967,97 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
       slowSpy.mockRestore();
     }
   });
+
+  it("supports creating a Practice Tool custom lobby (queueId=-1) and launching directly into Champ Select", async () => {
+    const { bridge: activeBridge } = await startFullStack();
+
+    const mobile = await SimulatedMobileClient.connectViaLan(
+      `ws://127.0.0.1:${activeBridge.getLanPort()}/ws`,
+      activeBridge.getSessionCredentials().secretKeyBase64Url
+    );
+    openMobiles.push(mobile);
+
+    await mobile.authenticate("practice-dev-1", "iPhone 16");
+
+    // Create Practice Tool lobby via queueId = -1
+    const practiceLobby = await mobile.rpc<LobbyState>("lobby.create", {
+      queueId: -1,
+    });
+    expect(practiceLobby.gameConfig.isCustom).toBe(true);
+    expect(practiceLobby.gameConfig.gameMode).toBe("PRACTICETOOL");
+    expect(practiceLobby.gameConfig.mapId).toBe(11);
+
+    // Start Practice Tool -> calls /lol-lobby/v1/lobby/custom/start-champ-select -> ChampSelect
+    const csPhaseEvent = mobile.waitForMessage(
+      (m) =>
+        m.kind === "lcu.event" &&
+        m.event.uri === "/lol-gameflow/v1/gameflow-phase" &&
+        m.event.data === "ChampSelect"
+    );
+    await mobile.rpc("lobby.startQueue");
+    await csPhaseEvent;
+  });
+
+  it("detects League automatically when phone connects FIRST and League opens AFTER without restarting bridge", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "riftlink-openafter-"));
+    const lockfilePath = path.join(tmpDir, "lockfile");
+
+    bridge = new DesktopBridge({
+      bridgeName: "OpenAfterPC",
+      lanPort: 0,
+      mockLcu: false,
+      disableConfigPersistence: true,
+      enableTunnel: false,
+      customLockfilePath: lockfilePath,
+      discoveryPollIntervalMs: 60_000, // relies on fs.watch instant trigger!
+    });
+
+    let laterMockLcu: MockLcuServer | null = null;
+    try {
+      await bridge.start();
+
+      // 1. Phone connects while League is NOT open yet
+      const mobile = await SimulatedMobileClient.connectViaLan(
+        `ws://127.0.0.1:${bridge.getLanPort()}/ws`,
+        bridge.getSessionCredentials().secretKeyBase64Url
+      );
+      openMobiles.push(mobile);
+
+      const auth = await mobile.authenticate("open-after-dev", "Android Phone");
+      expect(auth.snapshot.lcuConnected).toBe(false);
+
+      // 2. Listen for automatic state.snapshot when League opens later
+      const snapshotPromise = mobile.waitForMessage(
+        (m) => m.kind === "state.snapshot" && m.snapshot.lcuConnected === true,
+        4000
+      );
+
+      // 3. Open League AFTER phone is already connected (no bridge restart!)
+      laterMockLcu = new MockLcuServer();
+      const started = await laterMockLcu.start();
+      fs.writeFileSync(
+        lockfilePath,
+        `LeagueClient:${started.pid}:${started.port}:${started.password}:https`,
+        "utf8"
+      );
+
+      const snapMsg = await snapshotPromise;
+      expect(snapMsg.kind).toBe("state.snapshot");
+      if (snapMsg.kind === "state.snapshot") {
+        expect(snapMsg.snapshot.summoner?.gameName).toBe("HextechPilot");
+        expect(snapMsg.snapshot.queues.length).toBeGreaterThan(0);
+      }
+
+      const webStatus = (await (
+        await fetch(`${bridge.getDashboardUrl()}/api/status`)
+      ).json()) as BridgeStatusSummary;
+      expect(webStatus.lcuConnected).toBe(true);
+      expect(webStatus.summonerName).toBe("HextechPilot#NA1");
+    } finally {
+      if (laterMockLcu) {
+        await laterMockLcu.stop();
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

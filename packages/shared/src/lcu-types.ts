@@ -219,6 +219,10 @@ export interface GameQueue {
   showPositionSelector: boolean;
   isRanked: boolean;
   areFreeChampionsAllowed?: boolean;
+  isVisible?: boolean;
+  type?: string;
+  gameSelectCategory?: string;
+  gameSelectModeGroup?: string;
 }
 
 export interface LobbyMember {

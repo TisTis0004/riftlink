@@ -659,6 +659,8 @@ export class DesktopBridge extends EventEmitter {
   private lastForceRediscoverAt = 0;
   private lastGameflowPhase = "None";
   private lastSummonerName: string | null = null;
+  private bootQueuesHydrated = false;
+  private bootRankedHydrated = false;
   private firewallAllowed: boolean | null = null;
 
   private httpServer: http.Server | null = null;
@@ -2447,7 +2449,9 @@ export class DesktopBridge extends EventEmitter {
       this.stopped ||
       this.lcuClient !== client ||
       !client.isConnected() ||
-      this.lastSummonerName !== null
+      (this.lastSummonerName !== null &&
+        this.bootQueuesHydrated &&
+        this.bootRankedHydrated)
     ) {
       return;
     }
@@ -2456,40 +2460,76 @@ export class DesktopBridge extends EventEmitter {
       this.options.loginReadinessIntervalMs ??
       DEFAULT_LOGIN_READINESS_INTERVAL_MS;
     let inFlight = false;
+    let attempts = 0;
+    const maxAttempts = 30;
 
     const timer = setInterval(() => {
       if (
         this.stopped ||
         this.lcuClient !== client ||
         !client.isConnected() ||
-        this.lastSummonerName !== null
+        attempts >= maxAttempts ||
+        (this.lastSummonerName !== null &&
+          this.bootQueuesHydrated &&
+          this.bootRankedHydrated)
       ) {
         this.clearLoginReadinessTimer();
         return;
       }
       if (inFlight) return;
       inFlight = true;
-      void client
-        .getCurrentSummoner()
-        .then((summoner) => {
-          if (
-            this.stopped ||
-            this.lcuClient !== client ||
-            !summoner
-          ) {
-            return;
+      attempts += 1;
+
+      void (async () => {
+        let milestoneChanged = false;
+
+        if (this.lastSummonerName === null) {
+          const summoner = await client.getCurrentSummoner().catch(() => null);
+          if (this.stopped || this.lcuClient !== client) return;
+          if (summoner) {
+            const name = summoner.gameName
+              ? `${summoner.gameName}${summoner.tagLine ? `#${summoner.tagLine}` : ""}`
+              : summoner.displayName;
+            if (name) {
+              this.lastSummonerName = name;
+              milestoneChanged = true;
+            }
           }
-          const name = summoner.gameName
-            ? `${summoner.gameName}${summoner.tagLine ? `#${summoner.tagLine}` : ""}`
-            : summoner.displayName;
-          if (name) {
-            this.lastSummonerName = name;
-            this.clearLoginReadinessTimer();
-            void this.pushFullSnapshotToPeers();
+        }
+
+        if (!this.bootQueuesHydrated) {
+          const queues = await client.getGameQueues().catch(() => []);
+          if (this.stopped || this.lcuClient !== client) return;
+          if (queues.length > 0) {
+            this.bootQueuesHydrated = true;
+            milestoneChanged = true;
           }
-        })
+        }
+
+        if (!this.bootRankedHydrated) {
+          const ranked = await client.getCurrentRankedStats().catch(() => null);
+          if (this.stopped || this.lcuClient !== client) return;
+          if (ranked) {
+            this.bootRankedHydrated = true;
+            milestoneChanged = true;
+          }
+        }
+
+        if (milestoneChanged) {
+          this.broadcastBridgeStatus();
+          await this.pushFullSnapshotToPeers();
+        }
+
+        if (
+          this.lastSummonerName !== null &&
+          this.bootQueuesHydrated &&
+          this.bootRankedHydrated
+        ) {
+          this.clearLoginReadinessTimer();
+        }
+      })()
         .catch(() => {
-          // Riot Client still finishing login; retry on next tick
+          // Riot Client still finishing startup; retry on next tick
         })
         .finally(() => {
           inFlight = false;
@@ -2539,7 +2579,12 @@ export class DesktopBridge extends EventEmitter {
       return;
     }
     await this.pushFullSnapshotToPeers();
-    if (this.lcuClient === client && this.lastSummonerName === null) {
+    if (
+      this.lcuClient === client &&
+      (this.lastSummonerName === null ||
+        !this.bootQueuesHydrated ||
+        !this.bootRankedHydrated)
+    ) {
       this.startLoginReadinessPolling(client);
     } else {
       this.clearLoginReadinessTimer();
@@ -2646,6 +2691,8 @@ export class DesktopBridge extends EventEmitter {
     this.lcuCredentials = null;
     this.lastGameflowPhase = "None";
     this.lastSummonerName = null;
+    this.bootQueuesHydrated = false;
+    this.bootRankedHydrated = false;
   }
 
   private async connectLcuClient(credentials: LcuCredentials): Promise<void> {
@@ -2665,7 +2712,11 @@ export class DesktopBridge extends EventEmitter {
 
       client.on("wsConnected", () => {
         if (this.lcuClient !== client) return;
+        const wasRestFallback = this.restFallbackTimer !== null;
         this.clearRestFallbackTimer();
+        if (wasRestFallback || this.lastSummonerName === null) {
+          void this.handleLcuBecameConnected(client);
+        }
       });
 
       client.on("connected", () => {
@@ -2712,9 +2763,11 @@ export class DesktopBridge extends EventEmitter {
   private async refreshCachedLcuMeta(client: LcuClient): Promise<void> {
     if (this.lcuClient !== client || !client.isConnected()) return;
     try {
-      const [phase, summoner] = await Promise.all([
+      const [phase, summoner, queues, ranked] = await Promise.all([
         client.getGameflowPhase().catch(() => "None"),
         client.getCurrentSummoner().catch(() => null),
+        client.getGameQueues().catch(() => []),
+        client.getCurrentRankedStats().catch(() => null),
       ]);
       if (this.lcuClient !== client) return;
       this.lastGameflowPhase = phase;
@@ -2722,6 +2775,12 @@ export class DesktopBridge extends EventEmitter {
         this.lastSummonerName = summoner.gameName
           ? `${summoner.gameName}${summoner.tagLine ? `#${summoner.tagLine}` : ""}`
           : summoner.displayName;
+      }
+      if (queues.length > 0) {
+        this.bootQueuesHydrated = true;
+      }
+      if (ranked) {
+        this.bootRankedHydrated = true;
       }
     } catch {
       // Non-fatal metadata refresh

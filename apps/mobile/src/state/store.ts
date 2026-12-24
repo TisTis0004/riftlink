@@ -1695,17 +1695,27 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     },
 
     startSearch: async (): Promise<{ ok: true } | null> => {
+      const currentLobby = get().lobby;
+      const isCustomOrPractice = Boolean(
+        currentLobby?.gameConfig?.isCustom ||
+          currentLobby?.gameConfig?.gameMode?.toUpperCase() === "PRACTICETOOL"
+      );
       return get().executeOptimistic(
-        (state) => ({
-          searchState: state.searchState ?? {
-            searchState: "Searching",
-            timeInQueue: 0,
-            estimatedQueueTime: 60,
-            isCurrentlyInQueue: true,
-          },
-        }),
+        (state) => {
+          if (isCustomOrPractice) return {};
+          return {
+            searchState: state.searchState ?? {
+              searchState: "Searching",
+              timeInQueue: 0,
+              estimatedQueueTime: 60,
+              isCurrentlyInQueue: true,
+            },
+          };
+        },
         () => get().rpc("lobby.startQueue"),
-        "Failed to start matchmaking queue"
+        isCustomOrPractice
+          ? "Failed to start Practice Tool"
+          : "Failed to start matchmaking queue"
       );
     },
 

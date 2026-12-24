@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -56,10 +56,15 @@ export interface DiscoveryDiagnostics {
   hint: string | null;
 }
 
-const DEFAULT_POLL_INTERVAL_MS = 2000;
-const COMMAND_TIMEOUT_MS = 12_000;
+const DEFAULT_POLL_INTERVAL_MS = 1500;
+const COMMAND_TIMEOUT_MS = 5_000;
+const COMMAND_EXIT_DRAIN_MS = 250;
 const COMMAND_MAX_BUFFER = 4 * 1024 * 1024;
 const PORT_VERIFY_TIMEOUT_MS = 500;
+const MAX_POLL_DURATION_MS = 12_000;
+
+const cachedWindowsDiscoveredDirs = new Set<string>();
+let windowsWarmupCompleted = false;
 
 const WINDOWS_PRIMARY_DRIVES = ["C:", "D:", "E:", "F:", "G:"] as const;
 const WINDOWS_EXTRA_DRIVES = [
@@ -195,12 +200,6 @@ export function buildUnifiedPowerShellScript(
     "try{$it=Get-ItemProperty -Path $rk2 -ErrorAction SilentlyContinue;",
     "if($it){if($it.Location){Add-Dir ([string]$it.Location)};if($it.Path){Add-Dir ([string]$it.Path)}}",
     "}catch{}};",
-    "try{$ws=New-Object -ComObject WScript.Shell;",
-    "foreach($sm in @((Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs\\Riot Games'),(Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Riot Games'))){",
-    "if($sm -and (Test-Path -LiteralPath $sm)){foreach($lnk in @(Get-ChildItem -LiteralPath $sm -Filter '*.lnk' -ErrorAction SilentlyContinue)){",
-    "try{$sc=$ws.CreateShortcut($lnk.FullName);$tp=[string]$sc.TargetPath;",
-    "if($tp -like '*LeagueClient*'){Add-Dir (Split-Path $tp -Parent)}elseif($tp -like '*RiotClient*'){Add-RiotSibling $tp}",
-    "}catch{}}}}}catch{};",
     `try{$subs=${subdirsLiteral};foreach($drv in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)){`,
     "if($drv.Name -and $drv.Name.Length -eq 1){$root=$drv.Root;foreach($sub in $subs){Add-Dir (Join-Path $root $sub)}}",
     "}}catch{};",
@@ -216,46 +215,117 @@ const defaultFsAdapter: FsAdapter = {
   readdirSync: (p: string) => fs.readdirSync(p),
 };
 
-const defaultCommandRunner: CommandRunner = (command, args) => {
-  return new Promise((resolve) => {
+function killProcessTreeSafe(pid: number | undefined): void {
+  if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
     try {
-      execFile(
-        command,
-        args,
-        {
-          windowsHide: true,
-          timeout: COMMAND_TIMEOUT_MS,
-          maxBuffer: COMMAND_MAX_BUFFER,
-          encoding: "utf8",
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            const exitCode =
-              typeof error.code === "number" ? error.code : 1;
-            resolve({
-              stdout: typeof stdout === "string" ? stdout : "",
-              stderr:
-                typeof stderr === "string" && stderr.length > 0
-                  ? stderr
-                  : error.message,
-              exitCode,
-            });
-            return;
-          }
-          resolve({
-            stdout: typeof stdout === "string" ? stdout : "",
-            stderr: typeof stderr === "string" ? stderr : "",
-            exitCode: 0,
-          });
-        }
-      );
+      const killer = spawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        detached: true,
+      });
+      killer.on("error", () => {});
+      killer.unref();
+    } catch {
+      // Ignore taskkill errors
+    }
+  }
+}
+
+export const defaultCommandRunner: CommandRunner = (command, args) => {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let exitDrainTimer: ReturnType<typeof setTimeout> | null = null;
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, args, {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
     } catch (err) {
       resolve({
         stdout: "",
         stderr: err instanceof Error ? err.message : String(err),
         exitCode: 1,
       });
+      return;
     }
+
+    const finish = (exitCode: number, overrideStderr?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (exitDrainTimer) {
+        clearTimeout(exitDrainTimer);
+        exitDrainTimer = null;
+      }
+      resolve({
+        stdout,
+        stderr: overrideStderr !== undefined ? overrideStderr : stderr,
+        exitCode,
+      });
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      try {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } catch {
+        // Ignore stream destroy errors
+      }
+      try {
+        child.kill();
+      } catch {
+        // Ignore kill errors
+      }
+      killProcessTreeSafe(child.pid);
+      finish(124, stderr || `Command timed out after ${COMMAND_TIMEOUT_MS}ms`);
+    }, COMMAND_TIMEOUT_MS);
+    timeoutTimer.unref?.();
+
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length < COMMAND_MAX_BUFFER) {
+        stdout += chunk;
+      }
+    });
+
+    child.stderr?.on("data", (chunk: string) => {
+      if (stderr.length < COMMAND_MAX_BUFFER) {
+        stderr += chunk;
+      }
+    });
+
+    child.on("error", (err) => {
+      finish(1, stderr || err.message);
+    });
+
+    child.on("close", (code) => {
+      finish(typeof code === "number" ? code : 1);
+    });
+
+    // On Windows, grandchild processes can hold inherited stdio handles open after
+    // the parent exits; resolve cleanly after a brief drain window so polling never hangs.
+    child.on("exit", (code) => {
+      if (settled || exitDrainTimer) return;
+      const exitCode = typeof code === "number" ? code : 1;
+      exitDrainTimer = setTimeout(() => {
+        try {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {
+          // Ignore
+        }
+        finish(exitCode);
+      }, COMMAND_EXIT_DRAIN_MS);
+      exitDrainTimer.unref?.();
+    });
   });
 };
 
@@ -1114,13 +1184,26 @@ function collectWindowsFastLockfileCandidates(
     env
   );
 
+  // Include any custom install dirs previously learned from Registry/process scans
+  const cachedLockfiles: string[] = [];
+  if (!options.fsAdapter) {
+    for (const dir of cachedWindowsDiscoveredDirs) {
+      cachedLockfiles.push(path.win32.join(dir, "lockfile"));
+    }
+  }
+
   // Seed list for PowerShell stays compact while guaranteeing custom, metadata & C: default path
   const seedRaw = [
     ...priorityCandidates,
+    ...cachedLockfiles,
     "C:\\Riot Games\\League of Legends\\lockfile",
   ];
 
-  const allRaw: string[] = [...priorityCandidates, ...WINDOWS_FALLBACK_LOCKFILES];
+  const allRaw: string[] = [
+    ...priorityCandidates,
+    ...cachedLockfiles,
+    ...WINDOWS_FALLBACK_LOCKFILES,
+  ];
 
   // Expand to additional mounted drives H:-Z: whenever their root exists
   for (const drive of WINDOWS_EXTRA_DRIVES) {
@@ -1219,6 +1302,22 @@ async function runWindowsPowerShellDiscovery(
   return primary;
 }
 
+async function checkLeagueRunningViaTasklist(
+  commandRunner: CommandRunner
+): Promise<boolean | null> {
+  const res = await commandRunner("tasklist.exe", [
+    "/NH",
+    "/FO",
+    "CSV",
+    "/FI",
+    "IMAGENAME eq LeagueClient*",
+  ]);
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  return res.stdout.toLowerCase().includes("leagueclient");
+}
+
 /**
  * Discovers running League of Legends LCU credentials along with actionable diagnostics
  * (e.g., whether League is currently starting up or blocked by Admin UAC permissions).
@@ -1264,16 +1363,37 @@ export async function discoverLcuDiagnostics(
       fsAdapter,
       env
     );
+    let sawUnboundLockfile = false;
     for (const lockfilePath of allCandidates) {
       const creds = await tryReadLockfileResilient(
         lockfilePath,
         fsAdapter,
         isDefaultFs
       );
-      if (creds && (await verifyPort(creds.port))) {
+      if (creds) {
+        if (await verifyPort(creds.port)) {
+          if (isDefaultFs && creds.installDir) {
+            cachedWindowsDiscoveredDirs.add(creds.installDir);
+          }
+          return {
+            credentials: creds,
+            leagueProcessRunning: true,
+            accessDenied: false,
+            hint: null,
+          };
+        }
+        sawUnboundLockfile = true;
+      }
+    }
+
+    // 1.5. Fast idle gate on real Windows (~20ms via native tasklist.exe):
+    //      After initial warmup, avoid spawning PowerShell every 1.5s while League is closed.
+    if (isDefaultRunner && windowsWarmupCompleted) {
+      const tasklistHasLeague = await checkLeagueRunningViaTasklist(commandRunner);
+      if (tasklistHasLeague === false) {
         return {
-          credentials: creds,
-          leagueProcessRunning: true,
+          credentials: null,
+          leagueProcessRunning: false,
           accessDenied: false,
           hint: null,
         };
@@ -1283,7 +1403,7 @@ export async function discoverLcuDiagnostics(
     // 2. Unified Windows PowerShell discovery:
     //    - Process CIM + Get-Process (LeagueClientUx, LeagueClient, LeagueClientUxRender, RiotClientServices)
     //    - Windows Registry Uninstall & Riot Games keys
-    //    - Start Menu shortcuts & all mounted filesystem drives
+    //    - All mounted filesystem drives
     //    - Shared-read FileShare.ReadWrite|Delete + Get-Content fallback on ALL candidate lockfiles
     const psScript = buildUnifiedPowerShellScript(seedCandidates);
     const psResult = await runWindowsPowerShellDiscovery(
@@ -1293,13 +1413,31 @@ export async function discoverLcuDiagnostics(
       isDefaultRunner
     );
 
+    if (isDefaultRunner) {
+      windowsWarmupCompleted = true;
+    }
+
     let leagueProcessRunning = false;
     let accessDenied = false;
+    const psSucceeded = psResult.exitCode === 0;
 
-    if (psResult.exitCode === 0 && psResult.stdout.trim().length > 0) {
+    if (psSucceeded && psResult.stdout.trim().length > 0) {
       const parsed = parsePowerShellDiscoveryOutput(psResult.stdout);
       leagueProcessRunning = parsed.leagueProcessRunning;
       accessDenied = parsed.accessDenied;
+
+      if (isDefaultFs) {
+        for (const lf of parsed.lockfiles) {
+          const dir = getDirname(lf.path);
+          if (dir) cachedWindowsDiscoveredDirs.add(dir);
+        }
+        for (const proc of parsed.processes) {
+          if (proc.executablePath) {
+            const dir = getDirname(proc.executablePath);
+            if (dir) cachedWindowsDiscoveredDirs.add(dir);
+          }
+        }
+      }
 
       const creds = await resolvePowerShellResultToCredentials(
         parsed,
@@ -1307,6 +1445,9 @@ export async function discoverLcuDiagnostics(
         verifyPort
       );
       if (creds) {
+        if (isDefaultFs && creds.installDir) {
+          cachedWindowsDiscoveredDirs.add(creds.installDir);
+        }
         return {
           credentials: creds,
           leagueProcessRunning: true,
@@ -1316,33 +1457,35 @@ export async function discoverLcuDiagnostics(
       }
     }
 
-    // 3. WMIC fallback (older Windows systems or restricted PowerShell)
-    const wmicResult = await commandRunner("wmic", [
-      "PROCESS",
-      "WHERE",
-      "name='LeagueClientUx.exe'",
-      "GET",
-      "CommandLine,ExecutablePath,ProcessId",
-      "/VALUE",
-    ]);
+    // 3. WMIC fallback ONLY when PowerShell itself failed (never on healthy empty PowerShell results)
+    if (!psSucceeded) {
+      const wmicResult = await commandRunner("wmic", [
+        "PROCESS",
+        "WHERE",
+        "name='LeagueClientUx.exe'",
+        "GET",
+        "CommandLine,ExecutablePath,ProcessId",
+        "/VALUE",
+      ]);
 
-    if (wmicResult.exitCode === 0 && wmicResult.stdout.trim().length > 0) {
-      const entries = parseWmicCsvOutput(wmicResult.stdout);
-      if (entries.length > 0) {
-        leagueProcessRunning = true;
-      }
-      const creds = await resolveWmicEntriesToCredentials(
-        entries,
-        fsAdapter,
-        verifyPort
-      );
-      if (creds) {
-        return {
-          credentials: creds,
-          leagueProcessRunning: true,
-          accessDenied: false,
-          hint: null,
-        };
+      if (wmicResult.exitCode === 0 && wmicResult.stdout.trim().length > 0) {
+        const entries = parseWmicCsvOutput(wmicResult.stdout);
+        if (entries.length > 0) {
+          leagueProcessRunning = true;
+        }
+        const creds = await resolveWmicEntriesToCredentials(
+          entries,
+          fsAdapter,
+          verifyPort
+        );
+        if (creds) {
+          return {
+            credentials: creds,
+            leagueProcessRunning: true,
+            accessDenied: false,
+            hint: null,
+          };
+        }
       }
     }
 
@@ -1464,6 +1607,8 @@ function areCredentialsEqual(
 export class LcuDiscoveryWatcher extends EventEmitter {
   private options: DiscoveryOptions;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly fsWatchers = new Map<string, fs.FSWatcher>();
+  private readonly burstTimers = new Set<ReturnType<typeof setTimeout>>();
   private current: LcuCredentials | null = null;
   private lastDiagnostics: DiscoveryDiagnostics = {
     credentials: null,
@@ -1473,6 +1618,7 @@ export class LcuDiscoveryWatcher extends EventEmitter {
   };
   private running = false;
   private polling = false;
+  private pollStartedAt = 0;
 
   constructor(options: DiscoveryOptions = {}) {
     super();
@@ -1482,9 +1628,11 @@ export class LcuDiscoveryWatcher extends EventEmitter {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.refreshDirectoryWatchers();
     void this.pollOnce();
     const interval = this.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.timer = setInterval(() => {
+      this.refreshDirectoryWatchers();
       void this.pollOnce();
     }, interval);
   }
@@ -1495,6 +1643,147 @@ export class LcuDiscoveryWatcher extends EventEmitter {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.clearBurstTimers();
+    this.closeDirectoryWatchers();
+  }
+
+  private clearBurstTimers(): void {
+    for (const t of this.burstTimers) {
+      clearTimeout(t);
+    }
+    this.burstTimers.clear();
+  }
+
+  private closeDirectoryWatchers(): void {
+    for (const watcher of this.fsWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+    this.fsWatchers.clear();
+  }
+
+  private scheduleFsTriggerBurst(): void {
+    if (!this.running) return;
+    // Debounce burst checks: lockfile is created empty at t=0, populated by ~100ms,
+    // and LCU TCP port typically binds within ~650ms–1600ms.
+    this.clearBurstTimers();
+    for (const delayMs of [100, 650, 1600]) {
+      const t = setTimeout(() => {
+        this.burstTimers.delete(t);
+        if (this.running) {
+          void this.pollOnce();
+        }
+      }, delayMs);
+      t.unref?.();
+      this.burstTimers.add(t);
+    }
+  }
+
+  private collectWatchableDirs(): string[] {
+    if (this.options.fsAdapter) {
+      return [];
+    }
+    const platform = this.options.platform ?? process.platform;
+    const env = this.options.env ?? process.env;
+    const dirs: string[] = [];
+
+    if (
+      this.options.customLockfilePath &&
+      this.options.customLockfilePath.trim().length > 0
+    ) {
+      dirs.push(getDirname(this.options.customLockfilePath.trim()));
+    } else if (platform === "win32") {
+      const { allCandidates } = collectWindowsFastLockfileCandidates(
+        this.options,
+        defaultFsAdapter,
+        env
+      );
+      for (const candidate of allCandidates) {
+        dirs.push(getDirname(candidate));
+      }
+    } else {
+      if (
+        this.options.customInstallDir &&
+        this.options.customInstallDir.trim().length > 0
+      ) {
+        dirs.push(this.options.customInstallDir.trim());
+      }
+      if (platform === "darwin") {
+        dirs.push(getDirname(MACOS_FALLBACK_LOCKFILE));
+      }
+    }
+
+    const uniqueExisting: string[] = [];
+    const seen = new Set<string>();
+    for (const dir of dirs) {
+      if (!dir) continue;
+      const key = platform === "win32" ? dir.toLowerCase() : dir;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+          uniqueExisting.push(dir);
+        }
+      } catch {
+        // Ignore inaccessible candidate directory
+      }
+    }
+    return uniqueExisting;
+  }
+
+  private refreshDirectoryWatchers(): void {
+    if (!this.running || this.options.fsAdapter) return;
+    const targetDirs = this.collectWatchableDirs();
+    const platform = this.options.platform ?? process.platform;
+    const targetKeys = new Set(
+      targetDirs.map((d) => (platform === "win32" ? d.toLowerCase() : d))
+    );
+
+    // Close watchers for directories no longer targeted
+    for (const [key, watcher] of this.fsWatchers.entries()) {
+      if (!targetKeys.has(key)) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore
+        }
+        this.fsWatchers.delete(key);
+      }
+    }
+
+    // Attach lightweight fs.watch to each existing League install directory
+    for (const dir of targetDirs) {
+      const key = platform === "win32" ? dir.toLowerCase() : dir;
+      if (this.fsWatchers.has(key)) continue;
+      try {
+        const watcher = fs.watch(
+          dir,
+          { persistent: false },
+          (_eventType, filename) => {
+            if (!this.running) return;
+            const name =
+              typeof filename === "string" ? filename.toLowerCase() : "";
+            if (!name || name === "lockfile" || name.includes("lockfile")) {
+              this.scheduleFsTriggerBurst();
+            }
+          }
+        );
+        watcher.on("error", () => {
+          try {
+            watcher.close();
+          } catch {
+            // Ignore
+          }
+          this.fsWatchers.delete(key);
+        });
+        this.fsWatchers.set(key, watcher);
+      } catch {
+        // Ignore directories that cannot be watched on this OS/filesystem
+      }
+    }
   }
 
   setCustomInstallDir(dir?: string): void {
@@ -1503,6 +1792,7 @@ export class LcuDiscoveryWatcher extends EventEmitter {
       customInstallDir: dir && dir.trim().length > 0 ? dir.trim() : undefined,
     };
     if (this.running) {
+      this.refreshDirectoryWatchers();
       void this.pollOnce();
     }
   }
@@ -1516,6 +1806,7 @@ export class LcuDiscoveryWatcher extends EventEmitter {
           : undefined,
     };
     if (this.running) {
+      this.refreshDirectoryWatchers();
       void this.pollOnce();
     }
   }
@@ -1539,9 +1830,13 @@ export class LcuDiscoveryWatcher extends EventEmitter {
 
   async pollOnce(): Promise<LcuCredentials | null> {
     if (this.polling) {
-      return this.getCurrent();
+      // Watchdog: never stay permanently stuck even if a custom runner stalls
+      if (Date.now() - this.pollStartedAt < MAX_POLL_DURATION_MS) {
+        return this.getCurrent();
+      }
     }
     this.polling = true;
+    this.pollStartedAt = Date.now();
     try {
       const diagnostics = await discoverLcuDiagnostics(this.options);
       this.lastDiagnostics = diagnostics;

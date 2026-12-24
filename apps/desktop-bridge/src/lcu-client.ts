@@ -4,6 +4,8 @@ import * as https from "node:https";
 import WebSocket from "ws";
 import {
   EMOTE_WHEEL_SLOTS,
+  PRACTICE_TOOL_QUEUE_ID,
+  filterAndNormalizeQueues,
   type BlockedPlayer,
   type BridgeSettings,
   type ChampSelectSession,
@@ -747,15 +749,38 @@ export class LcuClient extends EventEmitter {
     );
   }
 
-  getGameQueues(): Promise<GameQueue[]> {
-    return this.request<GameQueue[]>("GET", "/lol-game-queues/v1/queues");
+  async getGameQueues(): Promise<GameQueue[]> {
+    const raw = await this.request<GameQueue[]>("GET", "/lol-game-queues/v1/queues");
+    return filterAndNormalizeQueues(raw);
   }
 
   getLobby(): Promise<LobbyState> {
     return this.request<LobbyState>("GET", "/lol-lobby/v2/lobby");
   }
 
+  createPracticeToolLobby(): Promise<LobbyState> {
+    return this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", {
+      customGameLobby: {
+        configuration: {
+          gameMode: "PRACTICETOOL",
+          gameMutator: "",
+          gameServerRegion: "",
+          mapId: 11,
+          mutators: { id: 1 },
+          spectatorPolicy: "AllAllowed",
+          teamSize: 5,
+        },
+        lobbyName: "Practice Tool",
+        lobbyPassword: "",
+      },
+      isCustom: true,
+    });
+  }
+
   createLobby(queueId: number): Promise<LobbyState> {
+    if (queueId === PRACTICE_TOOL_QUEUE_ID) {
+      return this.createPracticeToolLobby();
+    }
     return this.request<LobbyState>("POST", "/lol-lobby/v2/lobby", { queueId });
   }
 
@@ -827,7 +852,22 @@ export class LcuClient extends EventEmitter {
     );
   }
 
+  async startCustomChampSelect(): Promise<void> {
+    await this.request<void>(
+      "POST",
+      "/lol-lobby/v1/lobby/custom/start-champ-select"
+    );
+  }
+
   async startMatchmakingSearch(): Promise<void> {
+    const lobby = await this.getLobby().catch(() => null);
+    if (
+      lobby?.gameConfig?.isCustom ||
+      lobby?.gameConfig?.gameMode?.toUpperCase() === "PRACTICETOOL"
+    ) {
+      await this.startCustomChampSelect();
+      return;
+    }
     await this.request<void>("POST", "/lol-lobby/v2/lobby/matchmaking/search");
   }
 

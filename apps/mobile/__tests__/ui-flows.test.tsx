@@ -179,10 +179,15 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
         expect(screen.getByTestId("mode-card-sr")).toBeTruthy();
         expect(screen.getByTestId("mode-card-aram")).toBeTruthy();
         expect(screen.getByTestId("mode-card-other")).toBeTruthy();
+        expect(screen.getByTestId("mode-card-training")).toBeTruthy();
         expect(screen.getByTestId("create-lobby-420")).toBeTruthy();
       });
 
-      // Switch to ARAM mode -> verify ARAM queue -> switch back to Summoner's Rift
+      // Switch to Training -> verify Practice Tool -> switch to ARAM -> switch back to SR
+      fireEvent.click(screen.getByTestId("mode-card-training"));
+      await waitFor(() => {
+        expect(screen.getByTestId("create-lobby--1")).toBeTruthy();
+      });
       fireEvent.click(screen.getByTestId("mode-card-aram"));
       await waitFor(() => {
         expect(screen.getByTestId("create-lobby-450")).toBeTruthy();

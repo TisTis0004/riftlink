@@ -738,5 +738,80 @@ describe("LCU discovery (Windows PowerShell CIM, UAC elevation, WMIC, Riot metad
       expect(parsed.lockfiles).toHaveLength(1);
       expect(parsed.leagueProcessRunning).toBe(true);
     });
+
+    it("does NOT spawn wmic when PowerShell succeeds cleanly with no League process running", async () => {
+      const calledCommands: string[] = [];
+      const commandRunner: CommandRunner = vi.fn(async (cmd) => {
+        calledCommands.push(cmd);
+        if (cmd === "powershell.exe") {
+          return {
+            stdout: JSON.stringify({
+              Processes: [],
+              Lockfiles: [],
+              LeagueRunning: false,
+              AccessDenied: false,
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "wmic should never be called", exitCode: 1 };
+      });
+
+      const diag = await discoverLcuDiagnostics({
+        platform: "win32",
+        fsAdapter: createMemoryFs({}),
+        commandRunner,
+      });
+
+      expect(diag.credentials).toBeNull();
+      expect(diag.leagueProcessRunning).toBe(false);
+      expect(calledCommands).toEqual(["powershell.exe"]);
+    });
+
+    it("triggers instant fs.watch detection when lockfile is created while pollIntervalMs is 60s", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "riftlink-fswatch-"));
+      tempDirs.push(tmpDir);
+      const lockfilePath = path.join(tmpDir, "lockfile");
+
+      const watcher = new LcuDiscoveryWatcher({
+        platform: "linux",
+        customLockfilePath: lockfilePath,
+        pollIntervalMs: 60_000, // 1 minute — forces detection to rely on fs.watch trigger!
+        commandRunner: async () => ({ stdout: "", stderr: "", exitCode: 1 }),
+      });
+
+      const foundEvents: Array<{ port: number; password: string }> = [];
+      watcher.on("found", (creds) => {
+        foundEvents.push({ port: creds.port, password: creds.password });
+      });
+
+      watcher.start();
+      try {
+        // Let initial poll finish with no lockfile present
+        await new Promise((r) => setTimeout(r, 60));
+        expect(foundEvents).toHaveLength(0);
+
+        // Create lockfile AFTER watcher is already running -> fs.watch should detect in < 800ms
+        fs.writeFileSync(
+          lockfilePath,
+          "LeagueClient:7777:58123:FsWatchTriggerTok:https",
+          "utf8"
+        );
+
+        await vi.waitFor(
+          () => {
+            expect(foundEvents).toHaveLength(1);
+          },
+          { timeout: 2500 }
+        );
+        expect(foundEvents[0]).toEqual({
+          port: 58123,
+          password: "FsWatchTriggerTok",
+        });
+      } finally {
+        watcher.stop();
+      }
+    });
   });
 });

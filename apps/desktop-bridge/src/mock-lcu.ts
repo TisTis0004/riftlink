@@ -9,6 +9,7 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   DEFAULT_CHAMPIONS,
+  PRACTICE_TOOL_QUEUE_ID,
   type BlockedPlayer,
   type ChampSelectAction,
   type ChampSelectSession,
@@ -2051,6 +2052,49 @@ export class MockLcuServer {
     }
   }
 
+  private createPracticeToolLobbyInternal(): LobbyState {
+    const localMember: LobbyMember = {
+      summonerId: this.summoner.summonerId,
+      puuid: this.summoner.puuid,
+      summonerName: this.summoner.displayName,
+      gameName: this.summoner.gameName,
+      tagLine: this.summoner.tagLine,
+      summonerIconId: this.summoner.profileIconId,
+      summonerLevel: this.summoner.summonerLevel,
+      isLeader: true,
+      ready: true,
+      allowedInviteOthers: true,
+      allowedKickOthers: true,
+      allowedStartActivity: true,
+      firstPositionPreference: "UNSELECTED",
+      secondPositionPreference: "UNSELECTED",
+    };
+
+    const lobby: LobbyState = {
+      partyId: `party-${crypto.randomUUID()}`,
+      gameConfig: {
+        queueId: PRACTICE_TOOL_QUEUE_ID,
+        mapId: 11,
+        gameMode: "PRACTICETOOL",
+        showPositionSelector: false,
+        isCustom: true,
+        maxLobbySize: 1,
+      },
+      localMember,
+      members: [localMember],
+      invitations: [],
+      canStartActivity: true,
+    };
+
+    this.lobby = lobby;
+    this.searchState = null;
+    this.readyCheck = null;
+    this.champSelect = null;
+    this.setPhase("Lobby");
+    this.broadcastEvent("/lol-lobby/v2/lobby", "Create", lobby);
+    return lobby;
+  }
+
   private createLobbyInternal(
     queueId: number,
     extraMembers: LobbyMember[] = [],
@@ -2352,11 +2396,40 @@ export class MockLcuServer {
       }
 
       if (method === "POST" && pathname === "/lol-lobby/v2/lobby") {
-        const payload = (body as { queueId?: number } | undefined) ?? {};
+        const payload =
+          (body as
+            | {
+                queueId?: number;
+                isCustom?: boolean;
+                customGameLobby?: {
+                  configuration?: { gameMode?: string };
+                };
+              }
+            | undefined) ?? {};
+        const customMode =
+          payload.customGameLobby?.configuration?.gameMode?.toUpperCase();
+        if (payload.isCustom || customMode === "PRACTICETOOL" || payload.queueId === PRACTICE_TOOL_QUEUE_ID) {
+          const created = this.createPracticeToolLobbyInternal();
+          this.sendJson(res, 200, created);
+          return;
+        }
         const queueId =
           typeof payload.queueId === "number" ? payload.queueId : 420;
         const created = this.createLobbyInternal(queueId);
         this.sendJson(res, 200, created);
+        return;
+      }
+
+      if (
+        method === "POST" &&
+        pathname === "/lol-lobby/v1/lobby/custom/start-champ-select"
+      ) {
+        if (!this.lobby) {
+          this.sendError(res, 404, "Not in a lobby");
+          return;
+        }
+        this.enterChampSelect({ aram: false });
+        this.sendJson(res, 204);
         return;
       }
 
