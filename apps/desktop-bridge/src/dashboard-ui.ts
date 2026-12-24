@@ -45,6 +45,7 @@ export interface BridgeStatusSummary {
   runOnWindowsStartup: boolean;
   autoOpenWithLeague: boolean;
   desktopIntegration: DesktopIntegrationSettings;
+  firewallAllowed?: boolean | null;
   platform: string;
   uptimeSec: number;
 }
@@ -283,6 +284,33 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
     .dot.cyan {
       background: var(--cyan);
       box-shadow: 0 0 10px var(--cyan);
+    }
+
+    .firewall-callout {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      border-radius: 10px;
+      background: rgba(241, 196, 15, 0.1);
+      border: 1px solid rgba(241, 196, 15, 0.42);
+    }
+
+    .firewall-callout.visible {
+      display: flex;
+      flex-wrap: wrap;
+    }
+
+    .firewall-callout-text {
+      font-size: 13px;
+      color: var(--gold-bright);
+    }
+
+    .firewall-callout-sub {
+      font-size: 12px;
+      color: var(--text-muted);
     }
 
     .card {
@@ -768,6 +796,18 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
       </div>
     </section>
 
+    <!-- Windows Firewall Helper Banner (shown only on Windows if port 47820 isn't allowed yet) -->
+    <div
+      id="firewall-callout"
+      class="firewall-callout ${status.platform === "win32" && status.firewallAllowed === false ? "visible" : ""}"
+    >
+      <div>
+        <div class="firewall-callout-text">Allow phones on your Wi-Fi to connect directly</div>
+        <div class="firewall-callout-sub">Windows Firewall may block direct Wi-Fi pairing until you allow RiftLink once.</div>
+      </div>
+      <button type="button" id="btn-allow-firewall" class="primary" onclick="allowWindowsFirewall()">Allow Local Wi-Fi</button>
+    </div>
+
     <!-- Centerpiece High-Contrast QR Pairing Card -->
     <section class="card qr-hero">
       <h2 class="qr-heading">Scan with your phone to pair</h2>
@@ -966,6 +1006,12 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
         scanBtn.style.display = s.lcuConnected ? "none" : "";
       }
 
+      const fwCallout = document.getElementById("firewall-callout");
+      if (fwCallout) {
+        const needsFirewall = s.platform === "win32" && s.firewallAllowed === false;
+        fwCallout.classList.toggle("visible", needsFirewall);
+      }
+
       const dotPhone = document.getElementById("dot-phone");
       dotPhone.className = "dot " + (s.totalConnectedPeers > 0 ? "cyan" : "");
       const phoneText = s.totalConnectedPeers <= 0
@@ -1040,6 +1086,25 @@ export function renderDashboardHtml(status: BridgeStatusSummary): string {
       document.querySelectorAll(".mock-trigger-btn").forEach((btn) => {
         btn.disabled = !s.isMockLcu;
       });
+    }
+
+    async function allowWindowsFirewall() {
+      const btn = document.getElementById("btn-allow-firewall");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch("/api/settings/firewall", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (data.status) applyStatus(data.status);
+        if (res.ok && data.firewallAllowed) {
+          showToast("Windows Firewall updated — Wi-Fi pairing ready");
+        } else {
+          showToast(data.error || "Could not update Windows Firewall");
+        }
+      } catch {
+        showToast("Could not update Windows Firewall");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function scanForLeague() {

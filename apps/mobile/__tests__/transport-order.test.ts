@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { encodeBase64Url, type PairingPayload } from "@riftlink/shared";
+import {
+  decodeSecretKey,
+  encodeBase64Url,
+  encryptEnvelope,
+  type BridgeWireMessage,
+  type FullStateSnapshot,
+  type PairingPayload,
+} from "@riftlink/shared";
 import {
   RiftLinkConnection,
   orderTransportCandidates,
@@ -176,5 +183,143 @@ describe("orderTransportCandidates & HTTPS-smart transport probing", () => {
     const errMsg = await settledError;
     expect(errMsg).toContain("timed out after 400ms");
     expect(errMsg).toContain("timed out after 6000ms");
+  });
+
+  it("extends auth handshake timeout after onopen and retries transient wss:// cold-edge socket errors once", async () => {
+    vi.useFakeTimers();
+
+    const secretKeyB64 = createTestSecretKey();
+    const secretKeyBytes = decodeSecretKey(secretKeyB64);
+    let wssAttempts = 0;
+    const updatedEndpoints: string[][] = [];
+
+    class FlakyTunnelThenSlowAuthWebSocket implements WebSocketLike {
+      readyState = 0;
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: ((event: unknown) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+
+      constructor(url: string) {
+        if (url.startsWith("wss://")) {
+          wssAttempts += 1;
+          if (wssAttempts === 1) {
+            // First wss:// attempt fails with a transient cold-edge socket error
+            setTimeout(() => {
+              this.onerror?.({});
+            }, 50);
+          } else {
+            // Second wss:// attempt opens quickly, then auth.ok takes 2500ms (> lanProbeTimeoutMs=400ms)
+            setTimeout(() => {
+              this.readyState = 1;
+              this.onopen?.({});
+            }, 50);
+          }
+        }
+      }
+
+      send(): void {
+        setTimeout(() => {
+          const authOk: BridgeWireMessage = {
+            kind: "auth.ok",
+            deviceToken: "tok-123",
+            bridgeName: "TestPC",
+            lanUrls: [
+              "wss://refreshed-tunnel.trycloudflare.com/ws",
+              "ws://192.168.1.47:47820/ws",
+            ],
+            snapshot: {
+              stateSeq: 1,
+              bridgeName: "TestPC",
+              lcuConnected: true,
+              isMockLcu: false,
+              gameflowPhase: "None",
+              summoner: null,
+              ranked: null,
+              matchHistory: [],
+              queues: [],
+              lobby: null,
+              searchState: null,
+              receivedInvitations: [],
+              readyCheck: null,
+              champSelect: null,
+              pickableChampionIds: [],
+              bannableChampionIds: [],
+              skinCarousel: [],
+              runePages: [],
+              currentRunePageId: null,
+              recommendedRunePages: [],
+              friends: [],
+              friendRequests: [],
+              blockedPlayers: [],
+              conversations: [],
+              messagesByConversation: {},
+              ownedWardSkins: [],
+              ownedEmotes: [],
+              equippedWardSkinId: 0,
+              emoteWheel: {
+                CENTER: null,
+                TOP: null,
+                TOP_RIGHT: null,
+                RIGHT: null,
+                BOTTOM_RIGHT: null,
+                BOTTOM: null,
+                BOTTOM_LEFT: null,
+                LEFT: null,
+                TOP_LEFT: null,
+                START: null,
+                FIRST_BLOOD: null,
+                ACE: null,
+                VICTORY: null,
+              },
+              settings: { autoAccept: false, autoAcceptDelayMs: 1500 },
+            } as FullStateSnapshot,
+          };
+          const env = encryptEnvelope(secretKeyBytes, 1, authOk);
+          this.onmessage?.({ data: JSON.stringify(env) });
+        }, 2500);
+      }
+
+      close(): void {
+        this.readyState = 3;
+      }
+    }
+
+    const conn = new RiftLinkConnection(
+      {
+        onStateChange: () => {},
+        onSnapshot: () => {},
+        onWampEvent: () => {},
+        onBridgeStatus: () => {},
+        onRevoked: () => {},
+        onEndpointsUpdate: (urls) => updatedEndpoints.push(urls),
+      },
+      {
+        WebSocketCtor:
+          FlakyTunnelThenSlowAuthWebSocket as unknown as WebSocketConstructorLike,
+        lanProbeTimeoutMs: 400,
+      }
+    );
+
+    const payload: PairingPayload = {
+      lanUrls: ["wss://cold-edge.trycloudflare.com/ws"],
+      roomId: "room-flaky",
+      pairingCode: "ABCDEF",
+      secretKeyBase64Url: secretKeyB64,
+    };
+
+    const connectPromise = conn.connect(payload, "dev-flaky-1");
+    await vi.advanceTimersByTimeAsync(5000);
+    await connectPromise;
+
+    expect(wssAttempts).toBe(2);
+    expect(conn.isConnected()).toBe(true);
+    expect(updatedEndpoints).toEqual([
+      [
+        "wss://refreshed-tunnel.trycloudflare.com/ws",
+        "ws://192.168.1.47:47820/ws",
+      ],
+    ]);
+    conn.disconnect();
   });
 });

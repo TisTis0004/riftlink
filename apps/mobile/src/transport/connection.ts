@@ -57,6 +57,8 @@ export interface RiftLinkConnectionCallbacks {
   onBridgeStatus: (status: BridgeStatusEvent) => void;
   onRevoked: (reason: string) => void;
   onLatency?: (latencyMs: number) => void;
+  /** Fired when the bridge reports a fresh set of reachable endpoints (e.g. new tunnel address) */
+  onEndpointsUpdate?: (lanUrls: string[]) => void;
 }
 
 export interface RiftLinkConnectionOptions {
@@ -70,6 +72,11 @@ export interface RiftLinkConnectionOptions {
   deviceName?: string;
 }
 
+export interface ConnectOptions {
+  /** Keep retrying in the background (with backoff) if the first attempt fails */
+  retryOnFailure?: boolean;
+}
+
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
@@ -77,8 +84,10 @@ interface PendingRpc {
 }
 
 const WS_OPEN = 1;
-const DEFAULT_LAN_PROBE_TIMEOUT_MS = 1_200;
+const DEFAULT_LAN_PROBE_TIMEOUT_MS = 2_500;
 const DEFAULT_WSS_PROBE_TIMEOUT_MS = 6_000;
+const AUTH_HANDSHAKE_TIMEOUT_MS = 8_000;
+const WSS_TRANSIENT_RETRY_DELAY_MS = 700;
 const DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS = 8_000;
 const DEFAULT_BASE_BACKOFF_MS = 500;
 const DEFAULT_MAX_BACKOFF_MS = 10_000;
@@ -226,6 +235,7 @@ export class RiftLinkConnection {
   private hasConnectedOnce = false;
   private lifecycleListenersAttached = false;
   private lastBridgeOnlineOverRelay = true;
+  private retryOnFailure = false;
 
   private readonly handleVisibilityChange = (): void => {
     try {
@@ -304,7 +314,8 @@ export class RiftLinkConnection {
   async connect(
     payload: PairingPayload,
     deviceId: string,
-    deviceToken?: string
+    deviceToken?: string,
+    connectOptions: ConnectOptions = {}
   ): Promise<void> {
     const keyBytes = decodeSecretKey(payload.secretKeyBase64Url);
 
@@ -323,6 +334,7 @@ export class RiftLinkConnection {
     this.intentionallyDisconnected = false;
     this.reconnectAttempt = 0;
     this.hasConnectedOnce = false;
+    this.retryOnFailure = Boolean(connectOptions.retryOnFailure);
     this.attachLifecycleListeners();
 
     this.setMode("connecting", "Probing LAN & Relay...");
@@ -333,12 +345,33 @@ export class RiftLinkConnection {
       this.reconnectAttempt = 0;
     } catch (err) {
       this.closeActiveSocketQuietly();
-      this.setMode(
-        "disconnected",
-        err instanceof Error ? err.message : String(err)
-      );
+      if (this.retryOnFailure && !this.intentionallyDisconnected) {
+        this.setMode("reconnecting");
+        this.scheduleReconnect();
+      } else {
+        this.setMode(
+          "disconnected",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
       throw err;
     }
+  }
+
+  /** Replaces the endpoint list used for (re)connecting, e.g. after the bridge reports a new tunnel */
+  updateEndpoints(lanUrls: string[]): boolean {
+    if (!this.payload) return false;
+    const cleaned = lanUrls
+      .map((u) => (typeof u === "string" ? u.trim() : ""))
+      .filter((u) => u.length > 0);
+    if (cleaned.length === 0) return false;
+    const prev = this.payload.lanUrls ?? [];
+    if (prev.length === cleaned.length && prev.every((u, i) => u === cleaned[i])) {
+      return false;
+    }
+    this.payload = { ...this.payload, lanUrls: cleaned };
+    this.callbacks.onEndpointsUpdate?.(cleaned);
+    return true;
   }
 
   sendRpc<M extends RpcMethod>(
@@ -458,7 +491,7 @@ export class RiftLinkConnection {
       return;
     }
 
-    if (this.hasConnectedOnce && !this.reconnectInFlight) {
+    if ((this.hasConnectedOnce || this.retryOnFailure) && !this.reconnectInFlight) {
       this.clearReconnectTimer();
       this.reconnectAttempt = 0;
       void this.attemptReconnect();
@@ -484,12 +517,36 @@ export class RiftLinkConnection {
       if (this.intentionallyDisconnected) {
         throw new Error("Connection cancelled");
       }
-      try {
-        await this.probeLanUrl(lanUrl);
-        return;
-      } catch (err) {
+      const isSecureTunnel = lanUrl.trim().toLowerCase().startsWith("wss://");
+      let attempt = 0;
+      let lastErr: unknown = null;
+
+      while (attempt < (isSecureTunnel ? 2 : 1)) {
+        attempt += 1;
+        if (this.intentionallyDisconnected) {
+          throw new Error("Connection cancelled");
+        }
+        try {
+          await this.probeLanUrl(lanUrl);
+          return;
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransientSocketErr =
+            isSecureTunnel &&
+            attempt === 1 &&
+            (msg === "LAN socket error" || msg === "LAN socket closed before auth");
+          if (isTransientSocketErr && !this.intentionallyDisconnected) {
+            await new Promise((r) => setTimeout(r, WSS_TRANSIENT_RETRY_DELAY_MS));
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (lastErr !== null) {
         errors.push(
-          `LAN (${lanUrl}): ${err instanceof Error ? err.message : String(err)}`
+          `LAN (${lanUrl}): ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`
         );
       }
     }
@@ -561,7 +618,7 @@ export class RiftLinkConnection {
         return;
       }
 
-      const timeout = setTimeout(() => {
+      let timeout = setTimeout(() => {
         finishError(
           new Error(`LAN probe timed out after ${probeTimeoutMs}ms`)
         );
@@ -574,6 +631,16 @@ export class RiftLinkConnection {
 
       socket.onopen = () => {
         if (settled || !this.secretKey) return;
+        // Stage 2: Once TCP + WebSocket upgrade succeeds, give auth.ok a generous handshake window
+        // so slow LCU state hydration on PC never kills a working connection.
+        clearTimeout(timeout);
+        const authTimeoutMs = Math.max(probeTimeoutMs, AUTH_HANDSHAKE_TIMEOUT_MS);
+        timeout = setTimeout(() => {
+          finishError(
+            new Error(`Auth handshake timed out after ${authTimeoutMs}ms`)
+          );
+        }, authTimeoutMs);
+
         try {
           const hello: BridgeWireMessage = {
             kind: "auth.hello",
@@ -864,6 +931,10 @@ export class RiftLinkConnection {
     this.activeSocket = socket;
     this.activeTransport = transport;
     this.deviceToken = authOk.deviceToken;
+    this.hasConnectedOnce = true;
+    if (Array.isArray(authOk.lanUrls)) {
+      this.updateEndpoints(authOk.lanUrls);
+    }
 
     socket.onmessage = (event) => {
       if (this.activeSocket !== socket) return;
@@ -954,6 +1025,9 @@ export class RiftLinkConnection {
     switch (msg.kind) {
       case "auth.ok": {
         this.deviceToken = msg.deviceToken;
+        if (Array.isArray(msg.lanUrls)) {
+          this.updateEndpoints(msg.lanUrls);
+        }
         this.callbacks.onSnapshot(msg.snapshot, msg.deviceToken, msg.bridgeName);
         break;
       }
@@ -970,6 +1044,9 @@ export class RiftLinkConnection {
         break;
       }
       case "bridge.status": {
+        if (Array.isArray(msg.lanUrls)) {
+          this.updateEndpoints(msg.lanUrls);
+        }
         this.callbacks.onBridgeStatus({
           stateSeq: msg.stateSeq,
           lcuConnected: msg.lcuConnected,

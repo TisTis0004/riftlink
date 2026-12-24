@@ -4,6 +4,7 @@ import type { CommandRunner } from "./discovery.js";
 export const WINDOWS_RUN_REGISTRY_KEY =
   "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 export const WINDOWS_RUN_VALUE_NAME = "RiftLink";
+export const WINDOWS_FIREWALL_RULE_NAME = "RiftLink Desktop Bridge";
 
 const REG_COMMAND_TIMEOUT_MS = 8_000;
 
@@ -251,5 +252,118 @@ export function startWindowsSystemTray(
         }
       }
     },
+  };
+}
+
+export interface WindowsFirewallOptions {
+  port?: number;
+  exePath?: string;
+  platform?: NodeJS.Platform;
+  commandRunner?: CommandRunner;
+}
+
+export interface EnsureWindowsFirewallResult {
+  ok: boolean;
+  allowed: boolean;
+  alreadyAllowed?: boolean;
+  error?: string;
+}
+
+/**
+ * Unprivileged check for whether an inbound Windows Defender Firewall allow rule
+ * exists for RiftLink (`WINDOWS_FIREWALL_RULE_NAME`).
+ * Returns `null` on non-Windows platforms.
+ */
+export async function checkWindowsFirewallRule(
+  options: WindowsFirewallOptions = {}
+): Promise<boolean | null> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    return null;
+  }
+
+  const commandRunner = options.commandRunner ?? defaultRegCommandRunner;
+  const res = await commandRunner("netsh.exe", [
+    "advfirewall",
+    "firewall",
+    "show",
+    "rule",
+    `name=${WINDOWS_FIREWALL_RULE_NAME}`,
+  ]);
+  return res.exitCode === 0;
+}
+
+/**
+ * Ensures Windows Defender Firewall allows inbound TCP connections to RiftLink
+ * across Private, Public, and Domain profiles (single UAC prompt if not yet allowed).
+ * Safe no-op on non-Windows platforms.
+ */
+export async function ensureWindowsFirewallRule(
+  options: WindowsFirewallOptions = {}
+): Promise<EnsureWindowsFirewallResult> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    return { ok: true, allowed: true, alreadyAllowed: true };
+  }
+
+  const commandRunner = options.commandRunner ?? defaultRegCommandRunner;
+  const existing = await checkWindowsFirewallRule({ platform, commandRunner });
+  if (existing === true) {
+    return { ok: true, allowed: true, alreadyAllowed: true };
+  }
+
+  const port =
+    typeof options.port === "number" &&
+    Number.isInteger(options.port) &&
+    options.port > 0 &&
+    options.port <= 65535
+      ? options.port
+      : 47820;
+  const exePath = (options.exePath ?? process.execPath).trim();
+  const safeRule = WINDOWS_FIREWALL_RULE_NAME.replace(/"/g, "");
+  const safeExe = exePath.replace(/"/g, "");
+
+  const cmdSteps = [
+    `netsh advfirewall firewall delete rule name="${safeRule}" >nul 2>&1`,
+    `netsh advfirewall firewall add rule name="${safeRule}" dir=in action=allow protocol=TCP localport=${port} enable=yes profile=any`,
+  ];
+  if (safeExe.length > 0) {
+    cmdSteps.push(
+      `netsh advfirewall firewall add rule name="${safeRule}" dir=in action=allow program="${safeExe}" enable=yes profile=any`
+    );
+  }
+
+  const cmdArg = `/c ${cmdSteps.join(" & ")}`;
+  const psEscaped = cmdArg.replace(/'/g, "''");
+  const psScript = `Start-Process -FilePath 'cmd.exe' -ArgumentList '${psEscaped}' -Verb RunAs -WindowStyle Hidden -Wait`;
+
+  const res = await commandRunner("powershell.exe", [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-WindowStyle",
+    "Hidden",
+    "-Command",
+    psScript,
+  ]);
+
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      allowed: false,
+      error:
+        res.stderr.trim() ||
+        res.stdout.trim() ||
+        "Windows Firewall permission was cancelled or failed",
+    };
+  }
+
+  const verified = await checkWindowsFirewallRule({ platform, commandRunner });
+  return {
+    ok: verified === true,
+    allowed: verified === true,
+    ...(verified !== true
+      ? { error: "Could not confirm Windows Firewall rule was added" }
+      : {}),
   };
 }

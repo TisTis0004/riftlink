@@ -32,12 +32,17 @@ import {
   type TunnelStatus,
 } from "./tunnel.js";
 import {
+  WINDOWS_FIREWALL_RULE_NAME,
   WINDOWS_RUN_REGISTRY_KEY,
   WINDOWS_RUN_VALUE_NAME,
+  checkWindowsFirewallRule,
+  ensureWindowsFirewallRule,
   setWindowsStartupRegistry,
   startWindowsSystemTray,
+  type EnsureWindowsFirewallResult,
   type SetWindowsStartupOptions,
   type SetWindowsStartupResult,
+  type WindowsFirewallOptions,
   type WindowsSystemTrayHandle,
   type WindowsSystemTrayOptions,
 } from "./windows-integration.js";
@@ -45,10 +50,13 @@ import {
 export {
   CloudflareTunnelManager,
   DesktopBridge,
+  WINDOWS_FIREWALL_RULE_NAME,
   WINDOWS_RUN_REGISTRY_KEY,
   WINDOWS_RUN_VALUE_NAME,
+  checkWindowsFirewallRule,
   cloudflaredDownloadUrl,
   detectLanIpv4Addresses,
+  ensureWindowsFirewallRule,
   isTrustedLocalRequest,
   loadBridgeConfig,
   parseTryCloudflareUrl,
@@ -62,6 +70,7 @@ export {
   type BridgeStatusSummary,
   type DesktopBridgeOptions,
   type DesktopIntegrationSettings,
+  type EnsureWindowsFirewallResult,
   type PairedDeviceRecord,
   type PairedDeviceSummary,
   type SetWindowsStartupOptions,
@@ -69,6 +78,7 @@ export {
   type TunnelOptions,
   type TunnelReadyEvent,
   type TunnelStatus,
+  type WindowsFirewallOptions,
   type WindowsSystemTrayHandle,
   type WindowsSystemTrayOptions,
 };

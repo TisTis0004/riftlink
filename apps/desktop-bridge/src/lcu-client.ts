@@ -1276,6 +1276,26 @@ export class LcuClient extends EventEmitter {
     }
   }
 
+  private async safeGetWithTimeout<T>(
+    fn: () => Promise<T>,
+    fallback: T,
+    timeoutMs: number
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const result = await Promise.race<T>([
+        this.safeGet(fn, fallback),
+        new Promise<T>((resolve) => {
+          timer = setTimeout(() => resolve(fallback), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      return result;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async fetchFullStateSnapshot(meta: {
     stateSeq: number;
     bridgeName: string;
@@ -1305,7 +1325,11 @@ export class LcuClient extends EventEmitter {
       this.safeGet<GameflowPhase>(() => this.getGameflowPhase(), "None"),
       this.safeGet<SummonerProfile | null>(() => this.getCurrentSummoner(), null),
       this.safeGet<RankedStats | null>(() => this.getCurrentRankedStats(), null),
-      this.safeGet<MatchHistoryGame[]>(() => this.getMatchHistory(0, 19), []),
+      this.safeGetWithTimeout<MatchHistoryGame[]>(
+        () => this.getMatchHistory(0, 19),
+        [],
+        3500
+      ),
       this.safeGet<GameQueue[]>(() => this.getGameQueues(), []),
       this.safeGet<LobbyState | null>(() => this.getLobby(), null),
       this.safeGet<SearchState | null>(() => this.getSearchState(), null),
@@ -1324,13 +1348,14 @@ export class LcuClient extends EventEmitter {
       this.safeGet<FriendRequest[]>(() => this.getFriendRequests(), []),
       this.safeGet<BlockedPlayer[]>(() => this.getBlockedPlayers(), []),
       this.safeGet<ChatConversation[]>(() => this.getConversations(), []),
-      this.safeGet<EmoteItem[]>(() => this.getOwnedEmotes(), []),
+      this.safeGetWithTimeout<EmoteItem[]>(() => this.getOwnedEmotes(), [], 3500),
       this.safeGet<AccountLoadout[]>(() => this.getAccountLoadouts(), []),
     ]);
 
-    const ownedWardSkins = await this.safeGet<WardSkinItem[]>(
+    const ownedWardSkins = await this.safeGetWithTimeout<WardSkinItem[]>(
       () => this.getOwnedWardSkins(summoner?.summonerId),
-      []
+      [],
+      3500
     );
 
     let pickableChampionIds: number[] = [];
@@ -1375,9 +1400,10 @@ export class LcuClient extends EventEmitter {
     if (conversations.length > 0) {
       const entries = await Promise.all(
         conversations.map(async (conv) => {
-          const msgs = await this.safeGet<ChatMessage[]>(
+          const msgs = await this.safeGetWithTimeout<ChatMessage[]>(
             () => this.getConversationMessages(conv.id),
-            []
+            [],
+            3500
           );
           return [conv.id, msgs] as const;
         })

@@ -13,8 +13,11 @@ import type { CommandRunner } from "../src/discovery.js";
 import { parseCliArgs } from "../src/index.js";
 import { MockLcuServer } from "../src/mock-lcu.js";
 import {
+  WINDOWS_FIREWALL_RULE_NAME,
   WINDOWS_RUN_REGISTRY_KEY,
   WINDOWS_RUN_VALUE_NAME,
+  checkWindowsFirewallRule,
+  ensureWindowsFirewallRule,
   setWindowsStartupRegistry,
   startWindowsSystemTray,
 } from "../src/windows-integration.js";
@@ -276,5 +279,87 @@ describe("Windows Startup Registry & System Tray Integration", () => {
     expect(args.minimized).toBe(true);
     expect(args.headless).toBe(false);
     expect(args.port).toBe(47821);
+  });
+
+  it("checks and creates Windows Defender Firewall allow rule via netsh and elevated Start-Process", async () => {
+    let rulePresent = false;
+    const calls: Array<{ command: string; args: string[] }> = [];
+    const runner: CommandRunner = vi.fn(async (command, args) => {
+      calls.push({ command, args });
+      if (command === "netsh.exe" && args.includes("show")) {
+        return {
+          stdout: rulePresent ? `Rule Name: ${WINDOWS_FIREWALL_RULE_NAME}` : "",
+          stderr: rulePresent ? "" : "No rules match the specified criteria.",
+          exitCode: rulePresent ? 0 : 1,
+        };
+      }
+      if (command === "powershell.exe") {
+        rulePresent = true;
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "unexpected", exitCode: 1 };
+    });
+
+    expect(
+      await checkWindowsFirewallRule({ platform: "linux", commandRunner: runner })
+    ).toBeNull();
+    expect(
+      await checkWindowsFirewallRule({ platform: "win32", commandRunner: runner })
+    ).toBe(false);
+
+    const ensured = await ensureWindowsFirewallRule({
+      platform: "win32",
+      port: 47820,
+      exePath: "C:\\Program Files\\RiftLink\\riftlink-bridge-windows-x64.exe",
+      commandRunner: runner,
+    });
+    expect(ensured).toEqual({ ok: true, allowed: true });
+
+    const psCall = calls.find((c) => c.command === "powershell.exe");
+    expect(psCall).toBeDefined();
+    const psScript = psCall!.args[psCall!.args.length - 1];
+    expect(psScript).toContain("localport=47820");
+    expect(psScript).toContain("profile=any");
+    expect(psScript).toContain("-Verb RunAs");
+
+    // Subsequent call short-circuits when rule already exists
+    const already = await ensureWindowsFirewallRule({
+      platform: "win32",
+      commandRunner: runner,
+    });
+    expect(already).toEqual({ ok: true, allowed: true, alreadyAllowed: true });
+  });
+
+  it("exposes firewallAllowed status and POST /api/settings/firewall endpoint on DesktopBridge", async () => {
+    let allowed = false;
+    bridge = new DesktopBridge({
+      bridgeName: "FirewallBridgePC",
+      lanPort: 0,
+      mockLcu: true,
+      disableConfigPersistence: true,
+      enableTunnel: false,
+      firewallChecker: async () => allowed,
+      firewallEnsurer: async () => {
+        allowed = true;
+        return { ok: true, allowed: true };
+      },
+    });
+    await bridge.start();
+    await bridge.refreshFirewallStatus();
+
+    const dashUrl = bridge.getDashboardUrl();
+    const before = (await (await fetch(`${dashUrl}/api/status`)).json()) as BridgeStatusSummary;
+    expect(before.firewallAllowed).toBe(false);
+
+    const postRes = await fetch(`${dashUrl}/api/settings/firewall`, { method: "POST" });
+    expect(postRes.status).toBe(200);
+    const postJson = (await postRes.json()) as {
+      ok: boolean;
+      firewallAllowed: boolean;
+      status: BridgeStatusSummary;
+    };
+    expect(postJson.ok).toBe(true);
+    expect(postJson.firewallAllowed).toBe(true);
+    expect(postJson.status.firewallAllowed).toBe(true);
   });
 });

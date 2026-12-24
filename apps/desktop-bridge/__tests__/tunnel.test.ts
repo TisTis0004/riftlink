@@ -127,6 +127,8 @@ describe("CloudflareTunnelManager lifecycle", () => {
       "--url",
       "http://127.0.0.1:47820",
       "--no-autoupdate",
+      "--protocol",
+      "http2",
     ]);
     expect(spawnCalls[0].options.windowsHide).toBe(true);
     expect(manager.getStatus().status).toBe("starting");
@@ -372,5 +374,47 @@ describe("DesktopBridge + CloudflareTunnelManager integration", () => {
     await bridge.stop();
     expect(fakeChild.kill).toHaveBeenCalled();
     bridge = null;
+  });
+
+  it("waits for readinessProbe (/healthz) to return true before emitting ready", async () => {
+    const fakeChild = createFakeChild();
+    let probeCalls = 0;
+    let readyFired = false;
+
+    const manager = new CloudflareTunnelManager({
+      localPort: 47820,
+      binaryPath: "/fake/bin/cloudflared",
+      spawnFn: () => fakeChild as unknown as ChildProcess,
+      readinessTimeoutMs: 5_000,
+      readinessProbe: async (url) => {
+        probeCalls += 1;
+        expect(url).toBe("https://dns-warmup-11.trycloudflare.com");
+        // Succeed on second probe attempt
+        return probeCalls >= 2;
+      },
+    });
+    manager.on("ready", () => {
+      readyFired = true;
+    });
+
+    const startPromise = manager.start();
+    await Promise.resolve();
+
+    fakeChild.stderr.emit(
+      "data",
+      Buffer.from("INF https://dns-warmup-11.trycloudflare.com\n")
+    );
+
+    // Immediately after first probe returns false, tunnel must still be "starting"
+    await Promise.resolve();
+    expect(readyFired).toBe(false);
+    expect(manager.getStatus().status).toBe("starting");
+
+    const evt = await startPromise;
+    expect(probeCalls).toBeGreaterThanOrEqual(2);
+    expect(readyFired).toBe(true);
+    expect(evt.wssUrl).toBe("wss://dns-warmup-11.trycloudflare.com/ws");
+
+    await manager.stop();
   });
 });

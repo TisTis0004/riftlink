@@ -375,6 +375,8 @@ export type BridgeWireMessage =
       deviceToken: string;
       bridgeName: string;
       snapshot: FullStateSnapshot;
+      /** Current reachable bridge endpoints (tunnel wss:// + LAN ws://) so phones can self-heal saved links */
+      lanUrls?: string[];
     }
   | {
       kind: "auth.revoked";
@@ -410,6 +412,7 @@ export type BridgeWireMessage =
       settings: BridgeSettings;
       lcuDiscoverySource?: string;
       lcuStatusHint?: string;
+      lanUrls?: string[];
     }
   | {
       kind: "ping";

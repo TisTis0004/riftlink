@@ -188,7 +188,12 @@ class SimulatedMobileClient {
   async authenticate(
     deviceId: string,
     deviceName: string
-  ): Promise<{ deviceToken: string; bridgeName: string; snapshot: FullStateSnapshot }> {
+  ): Promise<{
+    deviceToken: string;
+    bridgeName: string;
+    snapshot: FullStateSnapshot;
+    lanUrls?: string[];
+  }> {
     this.sendEncrypted(
       {
         kind: "auth.hello",
@@ -206,6 +211,7 @@ class SimulatedMobileClient {
       deviceToken: msg.deviceToken,
       bridgeName: msg.bridgeName,
       snapshot: msg.snapshot,
+      ...(msg.lanUrls ? { lanUrls: msg.lanUrls } : {}),
     };
   }
 
@@ -910,6 +916,55 @@ describe("DesktopBridge + RelayServer + MockLcuServer End-to-End", () => {
         await lateMockLcu.stop();
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sends fast auth.ok within authSnapshotTimeoutMs even when LCU snapshot hydration is slow, then pushes full state.snapshot", async () => {
+    bridge = new DesktopBridge({
+      bridgeName: "FastAuthPC",
+      lanPort: 0,
+      mockLcu: true,
+      disableConfigPersistence: true,
+      enableTunnel: false,
+      authSnapshotTimeoutMs: 120,
+    });
+    await bridge.start();
+
+    // Artificially delay getFullStateSnapshot to simulate slow Riot Match History servers
+    const origGetSnap = bridge.getFullStateSnapshot.bind(bridge);
+    const slowSpy = vi
+      .spyOn(bridge, "getFullStateSnapshot")
+      .mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 450));
+        return origGetSnap();
+      });
+
+    try {
+      const mobile = await SimulatedMobileClient.connectViaLan(
+        `ws://127.0.0.1:${bridge.getLanPort()}/ws`,
+        bridge.getSessionCredentials().secretKeyBase64Url
+      );
+      openMobiles.push(mobile);
+
+      const followUpSnapshotPromise = mobile.waitForMessage(
+        (m) => m.kind === "state.snapshot" && m.snapshot.summoner?.gameName === "HextechPilot",
+        3000
+      );
+
+      const t0 = Date.now();
+      const auth = await mobile.authenticate("fast-auth-dev", "Pixel 9");
+      const elapsed = Date.now() - t0;
+
+      // Must complete auth.ok quickly (~120ms), well before the 450ms slow snapshot resolves
+      expect(elapsed).toBeLessThan(380);
+      expect(auth.snapshot.lcuConnected).toBe(true);
+      expect(auth.lanUrls?.length).toBeGreaterThanOrEqual(1);
+
+      // And full hydrated snapshot arrives right after via state.snapshot
+      const followUp = await followUpSnapshotPromise;
+      expect(followUp.kind).toBe("state.snapshot");
+    } finally {
+      slowSpy.mockRestore();
     }
   });
 });

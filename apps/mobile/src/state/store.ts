@@ -121,6 +121,25 @@ interface CachedProfileData {
   lastSyncedAt: number | null;
 }
 
+export const FRIENDLY_CONNECT_ERROR =
+  "Can't reach your PC. Make sure RiftLink is open on your PC, then scan its current QR code again.";
+
+/** Converts low-level transport errors into a short, non-technical message */
+export function toFriendlyConnectError(raw: string | null | undefined): string {
+  const text = (raw ?? "").trim();
+  if (!text) return FRIENDLY_CONNECT_ERROR;
+  if (/revoked/i.test(text)) {
+    return "This phone was unpaired from your PC. Scan the QR code on your PC to pair again.";
+  }
+  if (/invalid pairing|secret key|pairing input|pairing json/i.test(text)) {
+    return "That pairing link isn't valid. Scan the QR code on your PC again.";
+  }
+  if (/unable to reach|timed out|socket|websocket|probe|relay|network|connection/i.test(text)) {
+    return FRIENDLY_CONNECT_ERROR;
+  }
+  return text;
+}
+
 export function isConnectivityErrorMessage(text: string): boolean {
   return /not connected|unable to reach|timed out after|connection timed out|request timed out|probe timed out|handshake timed out|bridge is currently offline|league of legends client is not connected|websocket|network|sync failed|connection failed|disconnected by client|connection reset/i.test(
     text
@@ -456,7 +475,10 @@ export interface RiftStoreState {
 
   // Core lifecycle & state management
   connectWithPairingInput: (input: string) => Promise<boolean>;
-  connectWithPairingPayload: (payload: PairingPayload) => Promise<boolean>;
+  connectWithPairingPayload: (
+    payload: PairingPayload,
+    options?: { background?: boolean }
+  ) => Promise<boolean>;
   restoreSavedSession: () => Promise<boolean>;
   hydrateCachedProfile: () => boolean;
   disconnectAndUnpair: () => void;
@@ -655,8 +677,10 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     },
 
     connectWithPairingPayload: async (
-      payload: PairingPayload
+      payload: PairingPayload,
+      options?: { background?: boolean }
     ): Promise<boolean> => {
+      const background = Boolean(options?.background);
       if (activeConnection) {
         try {
           activeConnection.disconnect();
@@ -681,16 +705,26 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       const conn = createConnection({
         onStateChange: (mode, detail) => {
           set((state) => {
-            const nextErr =
-              mode === "lan" || mode === "relay"
-                ? null
-                : detail ?? state.connectionError;
+            let nextErr: string | null;
+            if (mode === "disconnected") {
+              nextErr = detail ? toFriendlyConnectError(detail) : state.connectionError;
+            } else {
+              // Online, connecting & background-retrying states never show red error banners
+              nextErr = null;
+            }
             return {
               connectionMode: mode,
               connectionError: nextErr,
               errorBanner: nextErr,
             };
           });
+        },
+        onEndpointsUpdate: (lanUrls) => {
+          const current = get().pairingPayload;
+          if (!current) return;
+          const updated: PairingPayload = { ...current, lanUrls: [...lanUrls] };
+          set({ pairingPayload: updated });
+          storage.setItem(STORAGE_KEYS.pairingPayload, JSON.stringify(updated));
         },
         onSnapshot: (snapshot, nextToken, bridgeName) => {
           if (nextToken) {
@@ -749,13 +783,25 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
       activeConnection = conn;
 
       try {
-        await conn.connect(payload, deviceId, existingToken);
-        storage.setItem(STORAGE_KEYS.pairingPayload, JSON.stringify(payload));
+        await conn.connect(payload, deviceId, existingToken, {
+          retryOnFailure: background,
+        });
+        storage.setItem(STORAGE_KEYS.pairingPayload, JSON.stringify(get().pairingPayload ?? payload));
         triggerImpactHaptic(get().hapticsEnabled);
         return true;
       } catch (err) {
-        const message =
+        const rawMessage =
           err instanceof Error ? err.message : "Failed to connect to PC bridge";
+        if (background && activeConnection === conn && !/revoked/i.test(rawMessage)) {
+          // Saved pairing: keep the cached profile on screen and keep retrying quietly
+          set({
+            connectionMode: "reconnecting",
+            connectionError: null,
+            errorBanner: null,
+          });
+          return false;
+        }
+        const message = toFriendlyConnectError(rawMessage);
         if (activeConnection === conn) {
           activeConnection = null;
         }
@@ -801,7 +847,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
 
       try {
         const parsed = parsePairingInput(rawSaved);
-        return await get().connectWithPairingPayload(parsed);
+        return await get().connectWithPairingPayload(parsed, { background: true });
       } catch {
         storage.removeItem(STORAGE_KEYS.pairingPayload);
         return false;

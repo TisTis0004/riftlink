@@ -530,7 +530,8 @@ describe("Offline profile caching, pushed state.snapshot, LCU auto-resync & toas
       .connectWithPairingPayload(createPairingPayload());
     expect(connected).toBe(false);
     expect(useRiftStore.getState().connectionMode).toBe("disconnected");
-    expect(useRiftStore.getState().connectionError).toContain("Unable to reach");
+    expect(useRiftStore.getState().connectionError).toContain("Can't reach your PC");
+    expect(useRiftStore.getState().connectionError).not.toContain("ws://");
     expect(useRiftStore.getState().toasts).toHaveLength(0);
 
     // 2. Optimistic action & match details while disconnected produce zero toasts

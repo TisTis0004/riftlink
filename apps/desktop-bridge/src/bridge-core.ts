@@ -26,6 +26,7 @@ import {
   type E2EEnvelope,
   type EmoteWheelSlot,
   type FullStateSnapshot,
+  type GameflowPhase,
   type LcuCredentials,
   type PairingPayload,
   type PositionPreference,
@@ -61,7 +62,11 @@ import {
   type TunnelReadyEvent,
   type TunnelStatus,
 } from "./tunnel.js";
-import { setWindowsStartupRegistry } from "./windows-integration.js";
+import {
+  checkWindowsFirewallRule,
+  ensureWindowsFirewallRule,
+  setWindowsStartupRegistry,
+} from "./windows-integration.js";
 
 export interface PairedDeviceRecord {
   deviceId: string;
@@ -103,6 +108,9 @@ export interface DesktopBridgeOptions {
   enableTunnel?: boolean;
   tunnelOptions?: Partial<TunnelOptions>;
   startupRegistrySetter?: typeof setWindowsStartupRegistry;
+  firewallChecker?: typeof checkWindowsFirewallRule;
+  firewallEnsurer?: typeof ensureWindowsFirewallRule;
+  authSnapshotTimeoutMs?: number;
   loginReadinessIntervalMs?: number;
   discoveryPollIntervalMs?: number;
 }
@@ -136,6 +144,7 @@ interface EncryptedReplyTarget {
 const DEFAULT_LAN_PORT = 47820;
 const DEFAULT_AUTO_ACCEPT_DELAY_MS = 1500;
 const DEFAULT_LOGIN_READINESS_INTERVAL_MS = 2500;
+const DEFAULT_AUTH_SNAPSHOT_TIMEOUT_MS = 800;
 const REST_FALLBACK_POLL_INTERVAL_MS = 2000;
 const ON_DEMAND_DISCOVERY_COOLDOWN_MS = 1500;
 const MAX_HTTP_BODY_BYTES = 1024 * 1024; // 1 MiB
@@ -650,6 +659,7 @@ export class DesktopBridge extends EventEmitter {
   private lastForceRediscoverAt = 0;
   private lastGameflowPhase = "None";
   private lastSummonerName: string | null = null;
+  private firewallAllowed: boolean | null = null;
 
   private httpServer: http.Server | null = null;
   private extraDashboardServer: http.Server | null = null;
@@ -768,6 +778,10 @@ export class DesktopBridge extends EventEmitter {
       await this.startMockLcuMode();
     } else {
       this.startLiveDiscoveryMode();
+    }
+
+    if (process.platform === "win32" || this.options.firewallChecker) {
+      void this.refreshFirewallStatus();
     }
   }
 
@@ -1062,9 +1076,27 @@ export class DesktopBridge extends EventEmitter {
         update.autoOpenWithLeague = body.autoOpenWithLeague;
       }
       const result = await this.setDesktopIntegration(update);
+      if (
+        update.firstRunCompleted === true &&
+        (process.platform === "win32" || this.options.firewallEnsurer) &&
+        this.firewallAllowed === false
+      ) {
+        void this.allowWindowsFirewall();
+      }
       sendJson(res, result.ok ? 200 : 500, {
         ok: result.ok,
         desktopIntegration: result.desktopIntegration,
+        ...(result.error ? { error: result.error } : {}),
+        status: this.getStatus(),
+      });
+      return;
+    }
+
+    if (method === "POST" && urlPath === "/api/settings/firewall") {
+      const result = await this.allowWindowsFirewall();
+      sendJson(res, result.ok ? 200 : 500, {
+        ok: result.ok,
+        firewallAllowed: result.allowed,
         ...(result.error ? { error: result.error } : {}),
         status: this.getStatus(),
       });
@@ -1423,6 +1455,7 @@ export class DesktopBridge extends EventEmitter {
       ...(!this.isLcuConnected() && this.lcuStatusHint
         ? { lcuStatusHint: this.lcuStatusHint }
         : {}),
+      lanUrls: this.getLanWsUrls(),
     });
   }
 
@@ -1498,17 +1531,69 @@ export class DesktopBridge extends EventEmitter {
         this.persistConfig();
         target.markAuthenticated(deviceId, deviceName);
 
-        if (!this.isMockLcu && !this.isLcuConnected()) {
-          await this.ensureLcuCheckedRecently();
+        const authBudgetMs = Math.max(
+          50,
+          this.options.authSnapshotTimeoutMs ?? DEFAULT_AUTH_SNAPSHOT_TIMEOUT_MS
+        );
+        const fullSnapshotPromise = this.getFullStateSnapshot();
+        const TIMED_OUT = Symbol("auth-snapshot-timeout");
+        let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+        const fastResult = await Promise.race<FullStateSnapshot | typeof TIMED_OUT>([
+          fullSnapshotPromise,
+          new Promise<typeof TIMED_OUT>((resolve) => {
+            budgetTimer = setTimeout(() => resolve(TIMED_OUT), authBudgetMs);
+            budgetTimer.unref?.();
+          }),
+        ]);
+        if (budgetTimer) clearTimeout(budgetTimer);
+
+        if (fastResult !== TIMED_OUT) {
+          target.send({
+            kind: "auth.ok",
+            deviceToken,
+            bridgeName: this.bridgeName,
+            snapshot: fastResult,
+            lanUrls: this.getLanWsUrls(),
+          });
+        } else {
+          // Send auth.ok immediately so LAN/tunnel probe never times out waiting on slow Riot endpoints,
+          // then push the full hydrated snapshot right after it resolves.
+          const preliminary: FullStateSnapshot = {
+            ...createOfflineSnapshot({
+              stateSeq: this.stateSeq,
+              bridgeName: this.bridgeName,
+              isMockLcu: this.isMockLcu,
+              settings: this.settings,
+              lcuDiscoverySource: this.lcuCredentials?.source,
+            }),
+            lcuConnected: this.isLcuConnected(),
+            gameflowPhase: this.lastGameflowPhase as GameflowPhase,
+          };
+          target.send({
+            kind: "auth.ok",
+            deviceToken,
+            bridgeName: this.bridgeName,
+            snapshot: preliminary,
+            lanUrls: this.getLanWsUrls(),
+          });
+          void fullSnapshotPromise
+            .then((fullSnapshot) => {
+              if (!this.stopped && target.isAuthenticated()) {
+                target.send({
+                  kind: "state.snapshot",
+                  snapshot: fullSnapshot,
+                });
+              }
+            })
+            .catch(() => {
+              // Non-fatal; mobile can resync or receive live WAMP updates
+            });
         }
 
-        const snapshot = await this.getFullStateSnapshot();
-        target.send({
-          kind: "auth.ok",
-          deviceToken,
-          bridgeName: this.bridgeName,
-          snapshot,
-        });
+        // Trigger non-blocking LCU discovery AFTER auth.ok so PowerShell/WMIC never delays pairing
+        if (!this.isMockLcu && !this.isLcuConnected()) {
+          void this.ensureLcuCheckedRecently();
+        }
         return;
       }
 
@@ -2846,6 +2931,8 @@ export class DesktopBridge extends EventEmitter {
       });
       manager.on("ready", (evt: TunnelReadyEvent) => {
         this.emit("tunnelReady", evt);
+        // Push the fresh tunnel address to every connected phone so saved links self-heal
+        this.broadcastBridgeStatus();
       });
       manager.on("error", (err: Error) => {
         if (this.listenerCount("tunnelError") > 0) {
@@ -2935,6 +3022,42 @@ export class DesktopBridge extends EventEmitter {
     }
 
     return snapshot;
+  }
+
+  async refreshFirewallStatus(): Promise<boolean | null> {
+    const checker = this.options.firewallChecker ?? checkWindowsFirewallRule;
+    try {
+      const allowed = await checker();
+      this.firewallAllowed = allowed;
+      return allowed;
+    } catch {
+      return this.firewallAllowed;
+    }
+  }
+
+  async allowWindowsFirewall(): Promise<{
+    ok: boolean;
+    allowed: boolean;
+    error?: string;
+  }> {
+    const ensurer = this.options.firewallEnsurer ?? ensureWindowsFirewallRule;
+    const port =
+      this.actualLanPort || this.options.lanPort || DEFAULT_LAN_PORT;
+    try {
+      const res = await ensurer({ port });
+      this.firewallAllowed = res.allowed;
+      return {
+        ok: res.ok,
+        allowed: res.allowed,
+        ...(res.error ? { error: res.error } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        allowed: this.firewallAllowed === true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   getDesktopIntegration(): DesktopIntegrationSettings {
@@ -3028,6 +3151,7 @@ export class DesktopBridge extends EventEmitter {
       runOnWindowsStartup: desktopIntegration.runOnWindowsStartup,
       autoOpenWithLeague: desktopIntegration.autoOpenWithLeague,
       desktopIntegration,
+      firewallAllowed: this.firewallAllowed,
       platform: process.platform,
       uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
     };

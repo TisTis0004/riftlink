@@ -47,9 +47,20 @@ export interface TunnelOptions {
   log?: (message: string) => void;
   platform?: NodeJS.Platform;
   arch?: string;
+  /**
+   * Verifies the public tunnel URL actually routes to the bridge before it is advertised
+   * (fresh trycloudflare.com hostnames take several seconds to propagate).
+   * Defaults to polling `<httpsUrl>/healthz` in production; skipped when `spawnFn` is injected
+   * (unit tests) unless explicitly provided. Pass `null` to disable.
+   */
+  readinessProbe?: ((httpsUrl: string) => Promise<boolean>) | null;
+  readinessTimeoutMs?: number;
 }
 
 const DEFAULT_START_TIMEOUT_MS = 45_000;
+const DEFAULT_READINESS_TIMEOUT_MS = 30_000;
+const READINESS_RETRY_INTERVAL_MS = 1_500;
+const READINESS_REQUEST_TIMEOUT_MS = 4_000;
 const STOP_TIMEOUT_MS = 3_000;
 const STOP_SIGKILL_DELAY_MS = 2_000;
 const RESTART_BACKOFF_MS = [5_000, 15_000, 30_000] as const;
@@ -156,6 +167,8 @@ export class CloudflareTunnelManager extends EventEmitter {
   private readonly log?: (message: string) => void;
   private readonly platform: NodeJS.Platform;
   private readonly arch: string;
+  private readonly readinessProbe: ((httpsUrl: string) => Promise<boolean>) | null;
+  private readonly readinessTimeoutMs: number;
 
   private status: TunnelState = "idle";
   private httpsUrl?: string;
@@ -184,6 +197,42 @@ export class CloudflareTunnelManager extends EventEmitter {
       ((command, args, spawnOptions) => spawn(command, [...args], spawnOptions));
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.log = options.log;
+    this.readinessTimeoutMs =
+      options.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS;
+    if (options.readinessProbe !== undefined) {
+      this.readinessProbe = options.readinessProbe;
+    } else if (options.spawnFn) {
+      this.readinessProbe = null;
+    } else {
+      this.readinessProbe = async (httpsUrl: string) => {
+        try {
+          const res = await this.fetchFn(`${httpsUrl}/healthz`, {
+            cache: "no-store",
+            signal: AbortSignal.timeout(READINESS_REQUEST_TIMEOUT_MS),
+          } as RequestInit);
+          return res.ok;
+        } catch {
+          return false;
+        }
+      };
+    }
+  }
+
+  private async waitForPublicReachability(
+    httpsUrl: string,
+    isStillRelevant: () => boolean
+  ): Promise<void> {
+    const probe = this.readinessProbe;
+    if (!probe) return;
+    const deadline = Date.now() + this.readinessTimeoutMs;
+    while (isStillRelevant() && Date.now() < deadline) {
+      if (await probe(httpsUrl)) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, READINESS_RETRY_INTERVAL_MS));
+    }
+    // Advertise anyway after the deadline; phones retry automatically.
+    this.log?.(`[tunnel] ${httpsUrl} not confirmed reachable yet; advertising anyway`);
   }
 
   getStatus(): TunnelStatus {
@@ -361,6 +410,8 @@ export class CloudflareTunnelManager extends EventEmitter {
       "--url",
       `http://127.0.0.1:${this.localPort}`,
       "--no-autoupdate",
+      "--protocol",
+      "http2",
     ];
 
     this.log?.(`[tunnel] Starting ${binPath} ${args.join(" ")}`);
@@ -384,6 +435,7 @@ export class CloudflareTunnelManager extends EventEmitter {
       this.child = child;
       let settled = false;
       let becameReady = false;
+      let announced = false;
       let timedOut = false;
       let exited = false;
       let scanBuffer = "";
@@ -419,21 +471,37 @@ export class CloudflareTunnelManager extends EventEmitter {
 
         becameReady = true;
         this.clearStartTimeoutTimer();
-        this.restartAttempt = 0;
 
-        const wssUrl = toWssUrl(httpsUrl);
-        this.httpsUrl = httpsUrl;
-        this.wssUrl = wssUrl;
-        this.status = "ready";
-        this.error = undefined;
+        const stillRelevant = () =>
+          this.active && this.child === child && !exited && !timedOut;
 
-        const readyPayload: TunnelReadyEvent = { httpsUrl, wssUrl };
-        this.log?.(`[tunnel] Ready: ${httpsUrl} (${wssUrl})`);
-        this.emit("ready", readyPayload);
+        const announceReady = () => {
+          if (!stillRelevant()) return;
+          announced = true;
+          this.restartAttempt = 0;
 
-        if (!settled) {
-          settled = true;
-          resolve(readyPayload);
+          const wssUrl = toWssUrl(httpsUrl);
+          this.httpsUrl = httpsUrl;
+          this.wssUrl = wssUrl;
+          this.status = "ready";
+          this.error = undefined;
+
+          const readyPayload: TunnelReadyEvent = { httpsUrl, wssUrl };
+          this.log?.(`[tunnel] Ready: ${httpsUrl} (${wssUrl})`);
+          this.emit("ready", readyPayload);
+
+          if (!settled) {
+            settled = true;
+            resolve(readyPayload);
+          }
+        };
+
+        if (this.readinessProbe) {
+          void this.waitForPublicReachability(httpsUrl, stillRelevant).then(
+            announceReady
+          );
+        } else {
+          announceReady();
         }
       };
 
@@ -488,7 +556,7 @@ export class CloudflareTunnelManager extends EventEmitter {
             ? `signal ${signal}`
             : `exit code ${code !== null ? code : "unknown"}`;
 
-        if (becameReady) {
+        if (announced) {
           this.httpsUrl = undefined;
           this.wssUrl = undefined;
           this.status = "error";
