@@ -753,14 +753,18 @@ export function ChampSelectScreen({
     };
   }, [champSelect, allActions, localCellId]);
 
-  // Already picked champions & ally hover intentions
+// Already picked champions & ally hover intentions
   const { pickedIds, allyHoverIds } = useMemo(() => {
     const picked = new Set<number>();
     const hovers = new Set<number>();
 
     if (champSelect) {
       for (const member of [...champSelect.myTeam, ...champSelect.theirTeam]) {
-        if (member.championId > 0) {
+        const isLocalUncompleted =
+          Number(member.cellId) === localCellId &&
+          activeLocalAction !== null &&
+          !activeLocalAction.completed;
+        if (member.championId > 0 && !isLocalUncompleted) {
           picked.add(member.championId);
         }
       }
@@ -789,7 +793,7 @@ export function ChampSelectScreen({
     }
 
     return { pickedIds: picked, allyHoverIds: hovers };
-  }, [champSelect, allActions, localCellId]);
+  }, [champSelect, allActions, localCellId, activeLocalAction]);
 
   // Incoming swap request (state === "RECEIVED")
   const incomingSwap = useMemo<SwapOffer | null>(() => {

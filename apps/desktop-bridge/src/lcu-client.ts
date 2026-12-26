@@ -84,7 +84,7 @@ export function resolveLocalChampSelectAction(
 
   const localCellId = Number(session.localPlayerCellId);
 
-  if (preferredActionId !== undefined && preferredActionId > 0) {
+  if (preferredActionId !== undefined && preferredActionId >= 0) {
     const exact = allActions.find(
       (a) =>
         Number(a.id) === Number(preferredActionId) &&
@@ -1767,22 +1767,6 @@ export class LcuClient extends EventEmitter {
   ): Promise<ChampSelectSession | null> {
     const session = await this.getChampSelectSession().catch(() => null);
 
-    // Blind Pick / simultaneous selection without action items
-    if (
-      session &&
-      Array.isArray(session.actions) &&
-      session.actions.flat().length === 0 &&
-      championId &&
-      championId > 0
-    ) {
-      await this.request<void>(
-        "PATCH",
-        "/lol-champ-select/v1/session/my-selection",
-        { championId, completed: true }
-      );
-      return this.getChampSelectSession().catch(() => null);
-    }
-
     const liveAction = session
       ? resolveLocalChampSelectAction(session, actionId)
       : null;
@@ -1801,9 +1785,25 @@ export class LcuClient extends EventEmitter {
       ).catch(() => {});
     }
 
-    // Step 2: Lock in via PATCH { completed: true } (handles both hover+lock atomically on live LCU)
-    let patchError: unknown = null;
+    // Step 2: Lock in via POST /complete with an explicit {} body
+    let completeError: unknown = null;
     try {
+      await this.request<void>(
+        "POST",
+        `/lol-champ-select/v1/session/actions/${targetId}/complete`,
+        {}
+      );
+    } catch (err) {
+      completeError = err;
+    }
+
+    // Step 3: Verify completion; if still not completed or POST failed, fall back to PATCH { completed: true }
+    let updated = await this.getChampSelectSession().catch(() => null);
+    const updatedAction = updated?.actions
+      ?.flat()
+      .find((a) => Number(a.id) === Number(targetId));
+
+    if (completeError !== null || (updatedAction && !updatedAction.completed)) {
       await this.request<void>(
         "PATCH",
         `/lol-champ-select/v1/session/actions/${targetId}`,
@@ -1811,21 +1811,6 @@ export class LcuClient extends EventEmitter {
           ...(effectiveChampId > 0 ? { championId: effectiveChampId } : {}),
           completed: true,
         }
-      );
-    } catch (err) {
-      patchError = err;
-    }
-
-    // Step 3: Verify completion in live session; if still not completed or PATCH failed, call POST /complete
-    let updated = await this.getChampSelectSession().catch(() => null);
-    const updatedAction = updated?.actions
-      ?.flat()
-      .find((a) => Number(a.id) === Number(targetId));
-
-    if (patchError !== null || (updatedAction && !updatedAction.completed)) {
-      await this.request<void>(
-        "POST",
-        `/lol-champ-select/v1/session/actions/${targetId}/complete`
       );
       updated = await this.getChampSelectSession().catch(() => updated);
     }
