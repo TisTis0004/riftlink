@@ -1,6 +1,6 @@
 ; RiftLink Windows Desktop Companion Installer (Inno Setup 6)
 #define MyAppName "RiftLink Desktop Bridge"
-#define MyAppVersion "1.2.2"
+#define MyAppVersion "1.2.3"
 #define MyAppPublisher "RiftLink"
 #define MyAppExeName "riftlink-bridge-windows-x64.exe"
 

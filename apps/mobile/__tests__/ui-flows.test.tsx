@@ -793,7 +793,7 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
       ).toBe(true);
 
       useRiftStore.setState({ rpc: origRpc });
-      expect(bridge.getStatus().bridgeVersion).toBe("1.2.2");
+      expect(bridge.getStatus().bridgeVersion).toBe("1.2.3");
     },
     30_000
   );

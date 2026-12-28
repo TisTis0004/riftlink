@@ -160,7 +160,7 @@ function sanitizeToastBody(body?: string): string | undefined {
     cleaned = "Choose two different lanes before starting matchmaking.";
   } else if (/Unsupported RPC method/i.test(cleaned)) {
     cleaned =
-      "Please update RiftLink on your PC to the latest version (v1.2.2) to use this mode.";
+      "Please update RiftLink on your PC to the latest version (v1.2.3) to use this mode.";
   }
   return cleaned.length > 0 ? cleaned : undefined;
 }
