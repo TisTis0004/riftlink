@@ -6,11 +6,15 @@ import {
   CUSTOM_GAME_QUEUE_ID,
   EMOTE_WHEEL_SLOTS,
   PRACTICE_TOOL_QUEUE_ID,
+  RIFTLINK_VERSION,
   filterAndNormalizeQueues,
+  resolveLocalActiveChampSelectAction,
+  resolveLocalPlayerCellId,
   type AvailableBotChampion,
   type BlockedPlayer,
   type BridgeSettings,
   type ChampSelectAction,
+  type ChampSelectActionKind,
   type ChampSelectSession,
   type ChatConversation,
   type ChatMessage,
@@ -71,67 +75,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * Resolves the local player's active Champion Select action across real LCU
- * edge cases (including when `isInProgress` is omitted/false on a simultaneous
- * pick group or when `localPlayerCellId` needs numeric normalization).
+ * edge cases (0-indexed action IDs, simultaneous bans/picks, Red-side cell IDs,
+ * and stale PLANNING action IDs).
  */
 export function resolveLocalChampSelectAction(
   session: ChampSelectSession,
-  preferredActionId?: number
+  preferredActionId?: number,
+  expectedType?: ChampSelectActionKind
 ): ChampSelectAction | null {
   const actions2d = Array.isArray(session.actions) ? session.actions : [];
-  const allActions = actions2d.flat();
-  if (allActions.length === 0) return null;
-
-  const localCellId = Number(session.localPlayerCellId);
-
-  if (preferredActionId !== undefined && preferredActionId >= 0) {
-    const exact = allActions.find(
-      (a) =>
-        Number(a.id) === Number(preferredActionId) &&
-        !a.completed &&
-        Number(a.actorCellId) === localCellId
-    );
-    if (exact) return exact;
-  }
-
-  const inProgress = allActions.find(
-    (a) =>
-      Number(a.actorCellId) === localCellId &&
-      !a.completed &&
-      Boolean(a.isInProgress) &&
-      (a.type === "ban" || a.type === "pick")
-  );
-  if (inProgress) return inProgress;
+  if (actions2d.flat().length === 0) return null;
 
   const phase = String(session.timer?.phase ?? "").toUpperCase();
-  if (phase !== "PLANNING" && phase !== "FINALIZATION" && phase !== "GAME_STARTING") {
-    const firstActiveGroup = actions2d.find((group) =>
-      Array.isArray(group) &&
-      group.some((a) => !a.completed && a.type !== "ten_bans_reveal")
-    );
-    if (firstActiveGroup) {
-      const inGroup = firstActiveGroup.find(
-        (a) =>
-          Number(a.actorCellId) === localCellId &&
-          !a.completed &&
-          (a.type === "ban" || a.type === "pick")
-      );
-      if (inGroup) return inGroup;
-    }
-  }
-
-  if (phase === "PLANNING") {
-    return (
-      allActions.find(
-        (a) =>
-          Number(a.actorCellId) === localCellId &&
-          !a.completed &&
-          a.type === "pick"
-      ) ?? null
-    );
-  }
-
-  return null;
+  const resolved = resolveLocalActiveChampSelectAction(session, {
+    preferredActionId,
+    expectedType,
+    allowPlanningPick: phase === "PLANNING",
+  });
+  return resolved && resolved.id >= 0 ? resolved : null;
 }
 
 export function normalizeRecommendedPosition(
@@ -386,7 +347,8 @@ const LOADOUT_KEY_TO_EMOTE_SLOT: Record<string, EmoteWheelSlot> =
     ])
   );
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 6_000;
+const CHAMP_SELECT_ACTION_TIMEOUT_MS = 3_500;
 const BASE_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5_000;
 
@@ -448,6 +410,16 @@ export class LcuClient extends EventEmitter {
   private restReachable = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private champSelectMutationChain: Promise<unknown> = Promise.resolve();
+
+  private enqueueChampSelectMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.champSelectMutationChain.then(fn, fn);
+    this.champSelectMutationChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
 
   constructor(credentials: LcuCredentials) {
     super();
@@ -555,6 +527,7 @@ export class LcuClient extends EventEmitter {
   disconnect(): void {
     this.active = false;
     this.clearReconnectTimer();
+    this.champSelectMutationChain = Promise.resolve();
 
     const wasConnected = this.isConnected();
     this.connected = false;
@@ -771,8 +744,10 @@ export class LcuClient extends EventEmitter {
   private async requestViaBunFetch<T>(
     method: string,
     normalizedPath: string,
-    payload: string | undefined
+    payload: string | undefined,
+    timeoutMs = REQUEST_TIMEOUT_MS
   ): Promise<T> {
+    const upperMethod = method.toUpperCase();
     const url = `https://127.0.0.1:${this.credentials.port}${normalizedPath}`;
     const headers: Record<string, string> = {
       Authorization: this.authHeader,
@@ -780,14 +755,20 @@ export class LcuClient extends EventEmitter {
     };
     if (payload !== undefined) {
       headers["Content-Type"] = "application/json";
+    } else if (
+      upperMethod === "POST" ||
+      upperMethod === "PUT" ||
+      upperMethod === "PATCH"
+    ) {
+      headers["Content-Length"] = "0";
     }
 
     const fetchInit = {
-      method: method.toUpperCase(),
+      method: upperMethod,
       headers,
       ...(payload !== undefined ? { body: payload } : {}),
       tls: { rejectUnauthorized: false },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     } as RequestInit;
 
     const res = await globalThis.fetch(url, fetchInit);
@@ -813,7 +794,7 @@ export class LcuClient extends EventEmitter {
       "message" in parsed &&
       typeof (parsed as { message: unknown }).message === "string"
         ? (parsed as { message: string }).message
-        : `LCU ${method.toUpperCase()} ${normalizedPath} failed with HTTP ${status}`;
+        : `LCU ${upperMethod} ${normalizedPath} failed with HTTP ${status}`;
 
     throw new LcuHttpError(status, normalizedPath, errMessage, parsed);
   }
@@ -821,8 +802,10 @@ export class LcuClient extends EventEmitter {
   private requestViaNodeHttp<T>(
     method: string,
     normalizedPath: string,
-    payload: string | undefined
+    payload: string | undefined,
+    timeoutMs = REQUEST_TIMEOUT_MS
   ): Promise<T> {
+    const upperMethod = method.toUpperCase();
     const headers: Record<string, string> = {
       Authorization: this.authHeader,
       Accept: "application/json",
@@ -831,15 +814,21 @@ export class LcuClient extends EventEmitter {
     if (payload !== undefined) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
+    } else if (
+      upperMethod === "POST" ||
+      upperMethod === "PUT" ||
+      upperMethod === "PATCH"
+    ) {
+      headers["Content-Length"] = "0";
     }
 
     const requestOptions: https.RequestOptions = {
       hostname: "127.0.0.1",
       port: this.credentials.port,
       path: normalizedPath,
-      method: method.toUpperCase(),
+      method: upperMethod,
       headers,
-      timeout: REQUEST_TIMEOUT_MS,
+      timeout: timeoutMs,
     };
 
     const useHttp = this.credentials.protocol === "http";
@@ -896,7 +885,7 @@ export class LcuClient extends EventEmitter {
               "message" in parsed &&
               typeof (parsed as { message: unknown }).message === "string"
                 ? (parsed as { message: string }).message
-                : `LCU ${method.toUpperCase()} ${normalizedPath} failed with HTTP ${status}`;
+                : `LCU ${upperMethod} ${normalizedPath} failed with HTTP ${status}`;
 
             reject(new LcuHttpError(status, normalizedPath, errMessage, parsed));
           });
@@ -906,7 +895,7 @@ export class LcuClient extends EventEmitter {
       req.on("timeout", () => {
         req.destroy(
           new Error(
-            `LCU ${method.toUpperCase()} ${normalizedPath} timed out after ${REQUEST_TIMEOUT_MS}ms`
+            `LCU ${upperMethod} ${normalizedPath} timed out after ${timeoutMs}ms`
           )
         );
       });
@@ -925,7 +914,8 @@ export class LcuClient extends EventEmitter {
   async request<T = unknown>(
     method: string,
     endpoint: string,
-    body?: unknown
+    body?: unknown,
+    timeoutMs = REQUEST_TIMEOUT_MS
   ): Promise<T> {
     const normalizedPath = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
@@ -936,7 +926,12 @@ export class LcuClient extends EventEmitter {
       typeof globalThis.fetch === "function"
     ) {
       try {
-        return await this.requestViaBunFetch<T>(method, normalizedPath, payload);
+        return await this.requestViaBunFetch<T>(
+          method,
+          normalizedPath,
+          payload,
+          timeoutMs
+        );
       } catch (err) {
         if (err instanceof LcuHttpError) {
           throw err;
@@ -945,7 +940,12 @@ export class LcuClient extends EventEmitter {
       }
     }
 
-    return this.requestViaNodeHttp<T>(method, normalizedPath, payload);
+    return this.requestViaNodeHttp<T>(
+      method,
+      normalizedPath,
+      payload,
+      timeoutMs
+    );
   }
 
   // ---- Profile & Match History ----
@@ -1733,89 +1733,287 @@ export class LcuClient extends EventEmitter {
     );
   }
 
-  async hoverChampion(actionId: number, championId: number): Promise<void> {
-    const session = await this.getChampSelectSession().catch(() => null);
-    if (session && Array.isArray(session.actions) && session.actions.flat().length === 0) {
-      await this.request<void>(
-        "PATCH",
-        "/lol-champ-select/v1/session/my-selection",
-        { championId }
-      );
-      return;
-    }
+  async hoverChampion(
+    actionId: number,
+    championId: number,
+    actionType?: ChampSelectActionKind
+  ): Promise<void> {
+    return this.enqueueChampSelectMutation(async () => {
+      const cleanChampId = Number(championId);
+      if (!Number.isInteger(cleanChampId) || cleanChampId <= 0) {
+        throw new Error(`Invalid championId: ${String(championId)}`);
+      }
 
-    const liveAction = session
-      ? resolveLocalChampSelectAction(session, actionId)
-      : null;
-    const targetId = liveAction?.id ?? actionId;
+      const session = await this.getChampSelectSession();
+      const allActions = Array.isArray(session.actions)
+        ? session.actions.flat()
+        : [];
 
-    // Avoid redundant PATCH when championId is already set on this action (real LCU can 500)
-    if (liveAction && liveAction.championId === championId) {
-      return;
-    }
+      if (allActions.length === 0) {
+        await this.request<void>(
+          "PATCH",
+          "/lol-champ-select/v1/session/my-selection",
+          { championId: cleanChampId },
+          CHAMP_SELECT_ACTION_TIMEOUT_MS
+        );
+        return;
+      }
 
-    await this.request<void>(
-      "PATCH",
-      `/lol-champ-select/v1/session/actions/${targetId}`,
-      { championId }
-    );
+      const localCellId = resolveLocalPlayerCellId(session);
+      const liveAction = resolveLocalActiveChampSelectAction(session, {
+        localCellId,
+        preferredActionId: actionId,
+        expectedType: actionType,
+        allowPlanningPick: true,
+      });
+
+      if (!liveAction || liveAction.id < 0 || liveAction.completed) {
+        const phase = String(session.timer?.phase ?? "").toUpperCase();
+        if (phase === "PLANNING") {
+          await this.request<void>(
+            "PATCH",
+            "/lol-champ-select/v1/session/my-selection",
+            { championPickIntent: cleanChampId },
+            CHAMP_SELECT_ACTION_TIMEOUT_MS
+          );
+        }
+        return;
+      }
+
+      // Avoid redundant PATCH when championId is already set on this action
+      if (Number(liveAction.championId) === cleanChampId) {
+        return;
+      }
+
+      try {
+        await this.request<void>(
+          "PATCH",
+          `/lol-champ-select/v1/session/actions/${liveAction.id}`,
+          { championId: cleanChampId },
+          CHAMP_SELECT_ACTION_TIMEOUT_MS
+        );
+      } catch (err) {
+        if (
+          err instanceof LcuHttpError &&
+          (err.status === 400 || err.status === 500)
+        ) {
+          await this.request<void>(
+            "PATCH",
+            `/lol-champ-select/v1/session/actions/${liveAction.id}`,
+            {
+              ...liveAction,
+              championId: cleanChampId,
+              completed: false,
+            },
+            CHAMP_SELECT_ACTION_TIMEOUT_MS
+          );
+          return;
+        }
+        throw err;
+      }
+    });
   }
 
   async completeChampSelectAction(
     actionId: number,
-    championId?: number
-  ): Promise<ChampSelectSession | null> {
-    const session = await this.getChampSelectSession().catch(() => null);
+    championId?: number,
+    actionType?: ChampSelectActionKind
+  ): Promise<ChampSelectSession> {
+    return this.enqueueChampSelectMutation(async () => {
+      const session = await this.getChampSelectSession();
+      const allActions = Array.isArray(session.actions)
+        ? session.actions.flat()
+        : [];
+      const localCellId = resolveLocalPlayerCellId(session);
 
-    const liveAction = session
-      ? resolveLocalChampSelectAction(session, actionId)
-      : null;
-    const targetId = liveAction?.id ?? actionId;
-    const effectiveChampId =
-      championId !== undefined && championId > 0
-        ? championId
-        : (liveAction?.championId ?? 0);
-
-    // Step 1: Ensure championId is set on LCU only if it differs from what's currently hovered
-    if (effectiveChampId > 0 && liveAction?.championId !== effectiveChampId) {
-      await this.request<void>(
-        "PATCH",
-        `/lol-champ-select/v1/session/actions/${targetId}`,
-        { championId: effectiveChampId }
-      ).catch(() => {});
-    }
-
-    // Step 2: Lock in via POST /complete with an explicit {} body
-    let completeError: unknown = null;
-    try {
-      await this.request<void>(
-        "POST",
-        `/lol-champ-select/v1/session/actions/${targetId}/complete`,
-        {}
-      );
-    } catch (err) {
-      completeError = err;
-    }
-
-    // Step 3: Verify completion; if still not completed or POST failed, fall back to PATCH { completed: true }
-    let updated = await this.getChampSelectSession().catch(() => null);
-    const updatedAction = updated?.actions
-      ?.flat()
-      .find((a) => Number(a.id) === Number(targetId));
-
-    if (completeError !== null || (updatedAction && !updatedAction.completed)) {
-      await this.request<void>(
-        "PATCH",
-        `/lol-champ-select/v1/session/actions/${targetId}`,
-        {
-          ...(effectiveChampId > 0 ? { championId: effectiveChampId } : {}),
-          completed: true,
+      // Actionless simultaneous lobby (legacy Blind Pick / custom without actions)
+      if (allActions.length === 0) {
+        const localMember = (session.myTeam ?? []).find(
+          (m) => Number(m.cellId) === localCellId
+        );
+        const champ =
+          championId !== undefined && Number(championId) > 0
+            ? Number(championId)
+            : Number(localMember?.championId ?? 0);
+        if (champ <= 0) {
+          throw new Error("Select a champion first before locking in.");
         }
-      );
-      updated = await this.getChampSelectSession().catch(() => updated);
-    }
+        await this.request<void>(
+          "PATCH",
+          "/lol-champ-select/v1/session/my-selection",
+          { championId: champ, completed: true },
+          CHAMP_SELECT_ACTION_TIMEOUT_MS
+        );
+        return this.getChampSelectSession();
+      }
 
-    return updated;
+      const liveAction = resolveLocalActiveChampSelectAction(session, {
+        localCellId,
+        preferredActionId: actionId,
+        expectedType: actionType,
+        allowPlanningPick: false,
+      });
+
+      if (!liveAction || liveAction.id < 0) {
+        // Idempotent check: if this action was already completed, return session
+        const alreadyCompleted = allActions.find(
+          (a) =>
+            Number(a.actorCellId) === localCellId &&
+            a.completed &&
+            a.championId > 0 &&
+            (actionType ? a.type === actionType : true) &&
+            (Number.isFinite(Number(actionId)) && Number(actionId) >= 0
+              ? Number(a.id) === Number(actionId)
+              : true)
+        );
+        if (alreadyCompleted) {
+          return session;
+        }
+
+        const phase = String(session.timer?.phase ?? "").toUpperCase();
+        if (phase === "PLANNING") {
+          throw new Error("Wait for Ban phase to start before locking in.");
+        }
+        throw new Error("It is not currently your turn to ban or pick.");
+      }
+
+      const targetId = Number(liveAction.id);
+      const effectiveChampId =
+        championId !== undefined && Number(championId) > 0
+          ? Number(championId)
+          : Number(liveAction.championId || 0);
+
+      if (effectiveChampId <= 0) {
+        throw new Error("Select a champion first before locking in.");
+      }
+
+      const isActionCompletedInSession = (
+        candidate: ChampSelectSession | null
+      ): boolean => {
+        if (!candidate) return false;
+        const found = (candidate.actions ?? [])
+          .flat()
+          .find((a) => Number(a.id) === targetId);
+        if (found) {
+          return Boolean(found.completed);
+        }
+        const phase = String(candidate.timer?.phase ?? "").toUpperCase();
+        return phase === "FINALIZATION" || phase === "GAME_STARTING";
+      };
+
+      let lastError: unknown = null;
+
+      // Pre-Hover: ensure target championId is set on this action before POST /complete
+      if (Number(liveAction.championId) !== effectiveChampId) {
+        try {
+          await this.request<void>(
+            "PATCH",
+            `/lol-champ-select/v1/session/actions/${targetId}`,
+            { championId: effectiveChampId },
+            CHAMP_SELECT_ACTION_TIMEOUT_MS
+          );
+        } catch (err) {
+          lastError = err;
+          try {
+            await this.request<void>(
+              "PATCH",
+              `/lol-champ-select/v1/session/actions/${targetId}`,
+              {
+                ...liveAction,
+                championId: effectiveChampId,
+                completed: false,
+              },
+              CHAMP_SELECT_ACTION_TIMEOUT_MS
+            );
+            lastError = null;
+          } catch (fullErr) {
+            lastError = fullErr;
+          }
+        }
+      }
+
+      // Strategy 1 (Official League Client UI): Bodyless POST .../complete (Content-Length: 0, no Content-Type)
+      try {
+        await this.request<void>(
+          "POST",
+          `/lol-champ-select/v1/session/actions/${targetId}/complete`,
+          undefined,
+          CHAMP_SELECT_ACTION_TIMEOUT_MS
+        );
+      } catch (err) {
+        lastError = err;
+      }
+
+      let updated = await this.getChampSelectSession().catch(() => null);
+      if (isActionCompletedInSession(updated)) {
+        return updated!;
+      }
+
+      // Strategy 2 (Atomic PATCH { championId, completed: true })
+      try {
+        await this.request<void>(
+          "PATCH",
+          `/lol-champ-select/v1/session/actions/${targetId}`,
+          {
+            championId: effectiveChampId,
+            completed: true,
+          },
+          CHAMP_SELECT_ACTION_TIMEOUT_MS
+        );
+      } catch (err) {
+        lastError = err;
+      }
+
+      updated = await this.getChampSelectSession().catch(() => updated);
+      if (isActionCompletedInSession(updated)) {
+        return updated!;
+      }
+
+      // Strategy 3 (Full LolChampSelectChampSelectAction struct PATCH + JSON {} POST /complete)
+      try {
+        await this.request<void>(
+          "PATCH",
+          `/lol-champ-select/v1/session/actions/${targetId}`,
+          {
+            ...liveAction,
+            championId: effectiveChampId,
+            completed: true,
+          },
+          CHAMP_SELECT_ACTION_TIMEOUT_MS
+        );
+      } catch (err) {
+        lastError = err;
+      }
+
+      updated = await this.getChampSelectSession().catch(() => updated);
+      if (isActionCompletedInSession(updated)) {
+        return updated!;
+      }
+
+      try {
+        await this.request<void>(
+          "POST",
+          `/lol-champ-select/v1/session/actions/${targetId}/complete`,
+          {},
+          CHAMP_SELECT_ACTION_TIMEOUT_MS
+        );
+      } catch (err) {
+        lastError = err;
+      }
+
+      updated = await this.getChampSelectSession().catch(() => updated);
+      if (isActionCompletedInSession(updated)) {
+        return updated!;
+      }
+
+      // Authoritative gate: never silently return success if LCU did not mark completed=true
+      if (lastError instanceof Error) {
+        throw lastError;
+      }
+      throw new Error(
+        `League Client did not complete ${liveAction.type} action #${targetId} for champion ${effectiveChampId}.`
+      );
+    });
   }
 
   async updateMySelection(patch: ChampSelectSelectionPatch): Promise<void> {
@@ -2353,6 +2551,7 @@ export class LcuClient extends EventEmitter {
     return {
       stateSeq: meta.stateSeq,
       bridgeName: meta.bridgeName,
+      bridgeVersion: RIFTLINK_VERSION,
       lcuConnected: this.isConnected(),
       isMockLcu: meta.isMockLcu,
       lcuDiscoverySource: this.credentials.source,

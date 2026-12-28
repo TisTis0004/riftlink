@@ -37,6 +37,7 @@ const DELAY_OPTIONS: ReadonlyArray<{ label: string; ms: number }> = [
 
 export function SettingsScreen(): React.JSX.Element {
   const bridgeName = useRiftStore((s) => s.bridgeName);
+  const bridgeVersion = useRiftStore((s) => s.bridgeVersion);
   const pairingPayload = useRiftStore((s) => s.pairingPayload);
   const settings = useRiftStore((s) => s.settings);
   const hapticsEnabled = useRiftStore((s) => s.hapticsEnabled);
@@ -221,6 +222,7 @@ export function SettingsScreen(): React.JSX.Element {
           <Text style={styles.pcLabel}>Connected PC</Text>
           <Text style={styles.pcName} numberOfLines={1}>
             {connectedPcName}
+            {bridgeVersion ? ` · v${bridgeVersion}` : ""}
           </Text>
         </View>
 

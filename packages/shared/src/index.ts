@@ -1,4 +1,5 @@
 export * from "./lcu-types.js";
+export * from "./champ-select-helpers.js";
 export * from "./queues.js";
 export * from "./protocol.js";
 export * from "./crypto.js";

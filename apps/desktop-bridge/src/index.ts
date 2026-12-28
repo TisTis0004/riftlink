@@ -314,8 +314,29 @@ async function runSelfTest(): Promise<number> {
       throw new Error("Expected FullStateSnapshot with connected Mock LCU and summoner profile");
     }
 
+    // Verify 0-indexed Champion Select Ban & Pick Lock-In end-to-end inside the compiled binary
+    const mockLcu = bridge.getMockLcu();
+    const lcuClient = bridge.getLcuClient();
+    if (!mockLcu || !lcuClient) {
+      throw new Error("Expected active MockLcuServer and LcuClient in self-test");
+    }
+    mockLcu.enterChampSelect({ zeroIndexedActions: true });
+    await lcuClient.hoverChampion(0, 84, "ban");
+    const afterBan = await lcuClient.completeChampSelectAction(0, 84, "ban");
+    const banAction = afterBan.actions.flat().find((a) => a.id === 0);
+    if (!banAction?.completed || !afterBan.bans.myTeamBans.includes(84)) {
+      throw new Error("Self-test failed: 0-indexed Ban action did not complete");
+    }
+    await lcuClient.hoverChampion(10, 103, "pick");
+    const afterPick = await lcuClient.completeChampSelectAction(10, 103, "pick");
+    const pickAction = afterPick.actions.flat().find((a) => a.id === 10);
+    if (!pickAction?.completed || afterPick.timer.phase !== "FINALIZATION") {
+      throw new Error("Self-test failed: Pick Lock-In action did not complete");
+    }
+    mockLcu.resetToNone();
+
     console.log(
-      `[self-test] Status OK | LCU=${snapshot.summoner.gameName}#${snapshot.summoner.tagLine} | Queues=${snapshot.queues.length} | RunePages=${snapshot.runePages.length}`
+      `[self-test] Status OK | Version=${snapshot.bridgeVersion ?? "unknown"} | LCU=${snapshot.summoner.gameName}#${snapshot.summoner.tagLine} | Queues=${snapshot.queues.length} | RunePages=${snapshot.runePages.length} | ChampSelectBanLock=OK`
     );
     console.log("SELF_TEST_OK");
     return 0;

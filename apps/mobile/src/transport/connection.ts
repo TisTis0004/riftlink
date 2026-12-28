@@ -40,6 +40,7 @@ export type WebSocketConstructorLike = new (url: string) => WebSocketLike;
 
 export interface BridgeStatusEvent {
   stateSeq: number;
+  bridgeVersion?: string;
   lcuConnected: boolean;
   isMockLcu: boolean;
   settings: BridgeSettings;
@@ -91,7 +92,7 @@ const WSS_TRANSIENT_RETRY_DELAY_MS = 700;
 const DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS = 8_000;
 const DEFAULT_BASE_BACKOFF_MS = 500;
 const DEFAULT_MAX_BACKOFF_MS = 10_000;
-const DEFAULT_RPC_TIMEOUT_MS = 5_000;
+const DEFAULT_RPC_TIMEOUT_MS = 8_000;
 const DEFAULT_PING_INTERVAL_MS = 10_000;
 
 /**
@@ -1049,6 +1050,7 @@ export class RiftLinkConnection {
         }
         this.callbacks.onBridgeStatus({
           stateSeq: msg.stateSeq,
+          ...(msg.bridgeVersion ? { bridgeVersion: msg.bridgeVersion } : {}),
           lcuConnected: msg.lcuConnected,
           isMockLcu: msg.isMockLcu,
           settings: msg.settings,

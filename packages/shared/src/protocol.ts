@@ -41,6 +41,7 @@ export interface BridgeSettings {
 export interface FullStateSnapshot {
   stateSeq: number;
   bridgeName: string;
+  bridgeVersion?: string;
   lcuConnected: boolean;
   isMockLcu: boolean;
   lcuDiscoverySource?: string;
@@ -238,15 +239,28 @@ export interface RpcMethodMap {
     result: ChatConversation;
   };
   "champSelect.hover": {
-    params: { actionId: number; championId: number };
+    params: {
+      actionId: number;
+      championId: number;
+      actionType?: "ban" | "pick";
+    };
     result: { ok: true };
   };
   "champSelect.lock": {
-    params: { actionId: number; championId: number };
+    params: {
+      actionId: number;
+      championId: number;
+      actionType?: "ban" | "pick";
+    };
     result: { ok: true; session?: ChampSelectSession };
   };
   "champSelect.ban": {
-    params: { actionId: number; championId: number; completed?: boolean };
+    params: {
+      actionId: number;
+      championId: number;
+      completed?: boolean;
+      actionType?: "ban" | "pick";
+    };
     result: { ok: true; session?: ChampSelectSession };
   };
   "champSelect.declareIntent": {
@@ -446,6 +460,7 @@ export type BridgeWireMessage =
   | {
       kind: "bridge.status";
       stateSeq: number;
+      bridgeVersion?: string;
       lcuConnected: boolean;
       isMockLcu: boolean;
       settings: BridgeSettings;

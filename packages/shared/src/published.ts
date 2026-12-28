@@ -3,6 +3,8 @@
  * and GitHub Releases downloads). Shared by the mobile app (install banner)
  * and the desktop bridge (default QR code PWA target + dashboard share links).
  */
+export const RIFTLINK_VERSION = "1.2.2";
+
 export const PUBLISHED_GITHUB_OWNER = "TisTis0004";
 export const PUBLISHED_GITHUB_REPO = "riftlink";
 

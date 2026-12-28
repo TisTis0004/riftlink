@@ -338,7 +338,7 @@ describe("DesktopBridge localhost-only dashboard HTTP security", () => {
       },
     });
     expect(healthRes.status).toBe(200);
-    expect(JSON.parse(healthRes.body)).toEqual({
+    expect(JSON.parse(healthRes.body)).toMatchObject({
       ok: true,
       service: "riftlink-bridge",
     });

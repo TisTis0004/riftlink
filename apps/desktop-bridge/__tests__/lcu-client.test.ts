@@ -503,4 +503,103 @@ describe("LcuClient + MockLcuServer (self-signed HTTPS + WSS WAMP 1.0)", () => {
     expect(resolved?.id).toBe(11);
     expect(resolved?.type).toBe("pick");
   });
+
+  it("completes 0-indexed actions (action.id === 0) on strict LCU rejecting non-empty POST /complete body", async () => {
+    mockLcu = new MockLcuServer({
+      autoProgressTimers: false,
+      rejectNonEmptyCompletePost: true,
+    });
+    const started = await mockLcu.start();
+    mockLcu.enterChampSelect({ zeroIndexedActions: true });
+
+    lcuClient = new LcuClient(started);
+    await lcuClient.connect();
+
+    // Hover & Ban on action.id === 0 (Cell 0)
+    await lcuClient.hoverChampion(0, 84, "ban");
+    const afterBan = await lcuClient.completeChampSelectAction(0, 84, "ban");
+    expect(afterBan.actions.flat().find((a) => a.id === 0)?.completed).toBe(true);
+    expect(afterBan.bans.myTeamBans).toContain(84);
+
+    // Hover & Pick Lock-In on action.id === 10 (with real-LCU member.championId set immediately on hover)
+    await lcuClient.hoverChampion(10, 103, "pick");
+    const hoveredSession = await lcuClient.getChampSelectSession();
+    expect(hoveredSession.myTeam.find((m) => m.cellId === 0)?.championId).toBe(103);
+    expect(hoveredSession.actions.flat().find((a) => a.id === 10)?.completed).toBe(false);
+
+    const afterPick = await lcuClient.completeChampSelectAction(10, 103, "pick");
+    expect(afterPick.actions.flat().find((a) => a.id === 10)?.completed).toBe(true);
+    expect(afterPick.timer.phase).toBe("FINALIZATION");
+  });
+
+  it("falls back to atomic PATCH and full-struct PATCH when POST /complete fails", async () => {
+    // 1. Atomic PATCH fallback
+    mockLcu = new MockLcuServer({
+      autoProgressTimers: false,
+      failCompletePostEndpoint: true,
+    });
+    let started = await mockLcu.start();
+    mockLcu.enterChampSelect({ zeroIndexedActions: true });
+
+    lcuClient = new LcuClient(started);
+    await lcuClient.connect();
+    const afterBan1 = await lcuClient.completeChampSelectAction(0, 99, "ban");
+    expect(afterBan1.actions.flat().find((a) => a.id === 0)?.completed).toBe(true);
+
+    lcuClient.disconnect();
+    await mockLcu.stop();
+
+    // 2. Full LolChampSelectChampSelectAction struct PATCH fallback
+    mockLcu = new MockLcuServer({
+      autoProgressTimers: false,
+      failCompletePostEndpoint: true,
+      requireFullActionStructOnPatch: true,
+    });
+    started = await mockLcu.start();
+    mockLcu.enterChampSelect({ zeroIndexedActions: true });
+
+    lcuClient = new LcuClient(started);
+    await lcuClient.connect();
+    const afterBan2 = await lcuClient.completeChampSelectAction(0, 84, "ban");
+    expect(afterBan2.actions.flat().find((a) => a.id === 0)?.completed).toBe(true);
+  });
+
+  it("throws an explicit error instead of returning silently when LCU does not mark action completed", async () => {
+    mockLcu = new MockLcuServer({
+      autoProgressTimers: false,
+      ignoreCompleteMutations: true,
+    });
+    const started = await mockLcu.start();
+    mockLcu.enterChampSelect({ zeroIndexedActions: true });
+
+    lcuClient = new LcuClient(started);
+    await lcuClient.connect();
+
+    await expect(
+      lcuClient.completeChampSelectAction(0, 84, "ban")
+    ).rejects.toThrow(/did not complete ban action #0/i);
+  });
+
+  it("serializes rapid concurrent hoverChampion + completeChampSelectAction calls in FIFO order", async () => {
+    mockLcu = new MockLcuServer({
+      autoProgressTimers: false,
+      rejectNonEmptyCompletePost: true,
+    });
+    const started = await mockLcu.start();
+    mockLcu.enterChampSelect({ zeroIndexedActions: true });
+
+    lcuClient = new LcuClient(started);
+    await lcuClient.connect();
+
+    // Fire rapid back-to-back hovers and immediate lock-ban without awaiting between them
+    const p1 = lcuClient.hoverChampion(0, 99, "ban");
+    const p2 = lcuClient.hoverChampion(0, 84, "ban");
+    const p3 = lcuClient.completeChampSelectAction(0, 84, "ban");
+    // Late stale hover arriving after completion should cleanly no-op instead of throwing
+    const p4 = lcuClient.hoverChampion(0, 99, "ban");
+
+    const [, , finalSession] = await Promise.all([p1, p2, p3, p4]);
+    expect(finalSession.actions.flat().find((a) => a.id === 0)?.completed).toBe(true);
+    expect(finalSession.bans.myTeamBans).toContain(84);
+  });
 });

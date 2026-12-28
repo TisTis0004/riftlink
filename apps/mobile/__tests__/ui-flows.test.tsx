@@ -683,4 +683,118 @@ describe("ui-flows: full end-to-end RiftLink mobile journey against live Desktop
     },
     30_000
   );
+
+  it(
+    "bans & locks in champions on 0-indexed actions (id === 0) with real-LCU pick hover setting member.championId immediately, and always surfaces errors on failed clicks",
+    async () => {
+      setConnectionFactory(
+        (callbacks) =>
+          new RiftLinkConnection(callbacks, {
+            WebSocketCtor: NodeWebSocket as unknown as WebSocketConstructorLike,
+            lanProbeTimeoutMs: 2500,
+            pingIntervalMs: 60_000,
+          })
+      );
+
+      const pairingUrl = bridge.getPairingUrl();
+      const mockLcu = bridge.getMockLcu()!;
+
+      // Enter 0-indexed Champ Select (localPlayerCellId=0, ban action id=0, pick action id=10)
+      mockLcu.enterChampSelect({ zeroIndexedActions: true });
+
+      render(<App />);
+
+      // Pair with bridge
+      fireEvent.change(screen.getByTestId("pair-input"), {
+        target: { value: pairingUrl },
+      });
+      fireEvent.click(screen.getByTestId("pair-submit-btn"));
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId("champ-select-screen")).toBeTruthy();
+          expect(screen.getByTestId("champ-select-phase-title").textContent).toBe(
+            "YOUR TURN TO BAN"
+          );
+        },
+        { timeout: 6000 }
+      );
+
+      // 1. Tap Akali (84) -> BAN button enables -> click BAN -> completes action.id === 0
+      fireEvent.change(screen.getByTestId("champ-search-input"), {
+        target: { value: "Akali" },
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("champ-cell-84")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("champ-cell-84"));
+      await waitFor(() => {
+        const cta = screen.getByTestId("champ-select-primary-cta");
+        expect(cta.textContent).toContain("BAN AKALI");
+        expect(cta.getAttribute("aria-disabled")).not.toBe("true");
+      });
+      fireEvent.click(screen.getByTestId("champ-select-primary-cta"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("champ-select-phase-title").textContent).toBe(
+          "YOUR TURN TO PICK"
+        );
+      });
+
+      // 2. Tap Ahri (103) -> MockLcuServer immediately sets myTeam[0].championId = 103 on hover!
+      //    Verify Ahri stays selectable & LOCK IN button remains ENABLED (never self-disabled!)
+      fireEvent.change(screen.getByTestId("champ-search-input"), {
+        target: { value: "Ahri" },
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("champ-cell-103")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("champ-cell-103"));
+
+      await waitFor(() => {
+        const localMember = useRiftStore
+          .getState()
+          .champSelect?.myTeam.find((m) => m.cellId === 0);
+        expect(localMember?.championId).toBe(103);
+        const cta = screen.getByTestId("champ-select-primary-cta");
+        expect(cta.textContent).toContain("LOCK IN AHRI");
+        expect(cta.getAttribute("aria-disabled")).not.toBe("true");
+      });
+
+      // Click LOCK IN AHRI -> transitions to FINALIZATION
+      fireEvent.click(screen.getByTestId("champ-select-primary-cta"));
+
+      await waitFor(() => {
+        expect(useRiftStore.getState().champSelect?.timer.phase).toBe(
+          "FINALIZATION"
+        );
+      });
+
+      // 3. Verify explicit user Ban/Lock-In failure ALWAYS pushes an error toast (never suppressed even on timeout)
+      const origRpc = useRiftStore.getState().rpc;
+      useRiftStore.setState({
+        rpc: (async () => {
+          throw new Error("RPC 'champSelect.lock' timed out after 8000ms");
+        }) as typeof origRpc,
+      });
+
+      const failedResult = await useRiftStore
+        .getState()
+        .completeChampSelectAction(10, 103, "pick");
+      expect(failedResult).toBeNull();
+      expect(
+        useRiftStore
+          .getState()
+          .toasts.some(
+            (t) =>
+              t.type === "error" &&
+              t.title === "Failed to lock in champion"
+          )
+      ).toBe(true);
+
+      useRiftStore.setState({ rpc: origRpc });
+      expect(bridge.getStatus().bridgeVersion).toBe("1.2.2");
+    },
+    30_000
+  );
 });

@@ -3,9 +3,11 @@ import {
   CUSTOM_GAME_QUEUE_ID,
   EMOTE_WHEEL_SLOTS,
   parsePairingInput,
+  resolveLocalActiveChampSelectAction,
   type AvailableBotChampion,
   type BlockedPlayer,
   type BridgeSettings,
+  type ChampSelectActionKind,
   type ChampSelectSession,
   type ChatConversation,
   type ChatMessage,
@@ -158,7 +160,7 @@ function sanitizeToastBody(body?: string): string | undefined {
     cleaned = "Choose two different lanes before starting matchmaking.";
   } else if (/Unsupported RPC method/i.test(cleaned)) {
     cleaned =
-      "Please update RiftLink on your PC to the latest version (v1.2.1) to use this mode.";
+      "Please update RiftLink on your PC to the latest version (v1.2.2) to use this mode.";
   }
   return cleaned.length > 0 ? cleaned : undefined;
 }
@@ -367,6 +369,7 @@ const DEFAULT_SETTINGS: BridgeSettings = {
 
 const INITIAL_DOMAIN_STATE = {
   bridgeName: "",
+  bridgeVersion: null as string | null,
   lcuConnected: false,
   isMockLcu: false,
   lcuDiscoverySource: null as string | null,
@@ -441,6 +444,7 @@ export interface RiftStoreState {
   deviceId: string;
   deviceToken: string | null;
   bridgeName: string;
+  bridgeVersion: string | null;
   lcuConnected: boolean;
   isMockLcu: boolean;
   lcuDiscoverySource: string | null;
@@ -519,7 +523,11 @@ export interface RiftStoreState {
   executeOptimistic: <T>(
     applyOptimistic: (state: RiftStoreState) => Partial<RiftStoreState>,
     action: () => Promise<T>,
-    rollbackMessage?: string
+    rollbackMessage?: string,
+    options?: {
+      forceToastOnError?: boolean;
+      suppressToastOnError?: boolean;
+    }
   ) => Promise<T | null>;
 
   // Profile & match history
@@ -597,11 +605,13 @@ export interface RiftStoreState {
   // Champion select
   hoverChampion: (
     actionId: number,
-    championId: number
+    championId: number,
+    actionType?: ChampSelectActionKind
   ) => Promise<{ ok: true } | null>;
   completeChampSelectAction: (
     actionId: number,
-    championId?: number
+    championId?: number,
+    actionType?: ChampSelectActionKind
   ) => Promise<{ ok: true } | null>;
   benchSwap: (championId: number) => Promise<{ ok: true } | null>;
   rerollChampSelect: () => Promise<{ ok: true } | null>;
@@ -792,6 +802,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         onBridgeStatus: (status) => {
           const wasLcuConnected = get().lcuConnected;
           set((state) => ({
+            bridgeVersion: status.bridgeVersion ?? state.bridgeVersion,
             lcuConnected: status.lcuConnected,
             isMockLcu: status.isMockLcu,
             lcuDiscoverySource:
@@ -1110,6 +1121,7 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         lastStateSeq: snapshot.stateSeq,
         lastSyncedAt: nextLastSyncedAt,
         bridgeName: snapshot.bridgeName || prev.bridgeName,
+        bridgeVersion: snapshot.bridgeVersion ?? prev.bridgeVersion,
         lcuConnected: snapshot.lcuConnected,
         isMockLcu: snapshot.isMockLcu,
         lcuDiscoverySource: snapshot.lcuDiscoverySource ?? null,
@@ -1541,7 +1553,11 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     executeOptimistic: async <T>(
       applyOptimistic: (state: RiftStoreState) => Partial<RiftStoreState>,
       action: () => Promise<T>,
-      rollbackMessage?: string
+      rollbackMessage?: string,
+      options?: {
+        forceToastOnError?: boolean;
+        suppressToastOnError?: boolean;
+      }
     ): Promise<T | null> => {
       const preState = get();
       const preSeq = preState.lastStateSeq;
@@ -1566,7 +1582,12 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
           set(rollbackPatch);
         }
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (!shouldSuppressErrorToast(get(), errMsg)) {
+        const shouldShowToast = options?.forceToastOnError
+          ? true
+          : options?.suppressToastOnError
+            ? false
+            : !shouldSuppressErrorToast(get(), errMsg);
+        if (shouldShowToast) {
           triggerErrorHaptic(get().hapticsEnabled);
           get().pushToast({
             type: "error",
@@ -2123,36 +2144,57 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
     // ---- Champion Select ----
     hoverChampion: async (
       actionId: number,
-      championId: number
+      championId: number,
+      actionType?: ChampSelectActionKind
     ): Promise<{ ok: true } | null> => {
       return get().executeOptimistic(
         (state) => {
-          if (!state.champSelect) return {};
+          if (!state.champSelect || actionId < 0) return {};
           return {
             champSelect: {
               ...state.champSelect,
               actions: state.champSelect.actions.map((group) =>
                 group.map((a) =>
-                  a.id === actionId ? { ...a, championId } : a
+                  Number(a.id) === Number(actionId) ? { ...a, championId } : a
                 )
               ),
             },
           };
         },
-        () => get().rpc("champSelect.hover", { actionId, championId }),
+        () =>
+          get().rpc("champSelect.hover", {
+            actionId,
+            championId,
+            ...(actionType ? { actionType } : {}),
+          }),
         "Failed to hover champion"
       );
     },
 
     completeChampSelectAction: async (
       actionId: number,
-      championId?: number
+      championId?: number,
+      actionType?: ChampSelectActionKind
     ): Promise<{ ok: true } | null> => {
       triggerImpactHaptic(get().hapticsEnabled);
-      const currentAction = get()
-        .champSelect?.actions.flat()
-        .find((a) => Number(a.id) === Number(actionId));
-      const resolvedChampionId = championId ?? currentAction?.championId ?? 0;
+      const cs = get().champSelect;
+      const currentAction = cs
+        ? (resolveLocalActiveChampSelectAction(cs, {
+            preferredActionId: actionId,
+            expectedType: actionType,
+            allowPlanningPick: false,
+          }) ??
+            cs.actions
+              .flat()
+              .find((a) => Number(a.id) === Number(actionId)) ??
+            null)
+        : null;
+      const resolvedType: ChampSelectActionKind =
+        actionType ?? (currentAction?.type === "ban" ? "ban" : "pick");
+      const resolvedChampionId =
+        championId !== undefined && championId > 0
+          ? championId
+          : (currentAction?.championId ?? 0);
 
       // Do NOT optimistically mark completed=true before LCU confirms; otherwise
       // any LCU rejection or race prematurely flips the UI to "Waiting for your turn".
@@ -2161,29 +2203,47 @@ export const useRiftStore = create<RiftStoreState>((set, get) => {
         () => ({}),
         async () => {
           const res =
-            currentAction?.type === "ban"
+            resolvedType === "ban"
               ? await get().rpc("champSelect.ban", {
                   actionId,
                   championId: resolvedChampionId,
                   completed: true,
+                  actionType: "ban",
                 })
               : await get().rpc("champSelect.lock", {
                   actionId,
                   championId: resolvedChampionId,
+                  actionType: "pick",
                 });
-          if (
-            res &&
-            "session" in res &&
-            res.session &&
-            get().lastStateSeq === preSeq
-          ) {
-            set({ champSelect: res.session });
+          if (res && "session" in res && res.session) {
+            const currentCs = get().champSelect;
+            const currentActionStillIncomplete =
+              actionId >= 0 &&
+              Boolean(
+                currentCs?.actions
+                  ?.flat()
+                  .find((a) => Number(a.id) === Number(actionId) && !a.completed)
+              );
+            const returnedActionCompleted =
+              actionId >= 0 &&
+              Boolean(
+                res.session.actions
+                  ?.flat()
+                  .find((a) => Number(a.id) === Number(actionId) && a.completed)
+              );
+            if (
+              get().lastStateSeq === preSeq ||
+              (currentActionStillIncomplete && returnedActionCompleted)
+            ) {
+              set({ champSelect: res.session });
+            }
           }
           return { ok: true as const };
         },
-        currentAction?.type === "ban"
+        resolvedType === "ban"
           ? "Failed to ban champion"
-          : "Failed to lock in champion"
+          : "Failed to lock in champion",
+        { forceToastOnError: true }
       );
     },
 

@@ -11,6 +11,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import {
   EMOTE_WHEEL_SLOTS,
   PUBLISHED_PWA_URL,
+  RIFTLINK_VERSION,
   buildCompactPairingUrl,
   decodeSecretKey,
   decryptEnvelope,
@@ -587,6 +588,7 @@ function createOfflineSnapshot(meta: {
   return {
     stateSeq: meta.stateSeq,
     bridgeName: meta.bridgeName,
+    bridgeVersion: RIFTLINK_VERSION,
     lcuConnected: false,
     isMockLcu: meta.isMockLcu,
     lcuDiscoverySource: meta.lcuDiscoverySource,
@@ -982,7 +984,12 @@ export class DesktopBridge extends EventEmitter {
 
     // Public health probe (accessible through Cloudflare Quick Tunnel, no secrets)
     if (method === "GET" && urlPath === "/healthz") {
-      sendJson(res, 200, { ok: true, service: "riftlink-bridge" }, true);
+      sendJson(
+        res,
+        200,
+        { ok: true, service: "riftlink-bridge", version: RIFTLINK_VERSION },
+        true
+      );
       return;
     }
 
@@ -1448,6 +1455,7 @@ export class DesktopBridge extends EventEmitter {
     this.broadcastToPeers({
       kind: "bridge.status",
       stateSeq: this.stateSeq,
+      bridgeVersion: RIFTLINK_VERSION,
       lcuConnected: this.isLcuConnected(),
       isMockLcu: this.isMockLcu,
       settings: { ...this.settings },
@@ -1995,7 +2003,15 @@ export class DesktopBridge extends EventEmitter {
       case "champSelect.hover":
       case "champSelect.hoverChampion": {
         const lcu = this.requireLcu();
-        await lcu.hoverChampion(Number(params.actionId), Number(params.championId));
+        const actionType =
+          params.actionType === "ban" || params.actionType === "pick"
+            ? params.actionType
+            : undefined;
+        await lcu.hoverChampion(
+          Number(params.actionId),
+          Number(params.championId),
+          actionType
+        );
         return { ok: true };
       }
 
@@ -2004,14 +2020,21 @@ export class DesktopBridge extends EventEmitter {
         const lcu = this.requireLcu();
         const championId =
           params.championId !== undefined ? Number(params.championId) : undefined;
+        const actionType =
+          params.actionType === "ban" || params.actionType === "pick"
+            ? params.actionType
+            : method === "champSelect.lock"
+              ? "pick"
+              : undefined;
         const session = await lcu.completeChampSelectAction(
           Number(params.actionId),
-          championId
+          championId,
+          actionType
         );
         if (lcu.isRestOnly()) {
           void this.pushFullSnapshotToPeers();
         }
-        return { ok: true, ...(session ? { session } : {}) };
+        return { ok: true, session };
       }
 
       case "champSelect.ban": {
@@ -2019,14 +2042,18 @@ export class DesktopBridge extends EventEmitter {
         const actionId = Number(params.actionId);
         const championId = Number(params.championId);
         if (params.completed === false) {
-          await lcu.hoverChampion(actionId, championId);
+          await lcu.hoverChampion(actionId, championId, "ban");
           return { ok: true };
         }
-        const session = await lcu.completeChampSelectAction(actionId, championId);
+        const session = await lcu.completeChampSelectAction(
+          actionId,
+          championId,
+          "ban"
+        );
         if (lcu.isRestOnly()) {
           void this.pushFullSnapshotToPeers();
         }
-        return { ok: true, ...(session ? { session } : {}) };
+        return { ok: true, session };
       }
 
       case "champSelect.declareIntent": {
@@ -3280,6 +3307,7 @@ export class DesktopBridge extends EventEmitter {
 
     return {
       bridgeName: this.bridgeName,
+      bridgeVersion: RIFTLINK_VERSION,
       lcuConnected: this.isLcuConnected(),
       isMockLcu: this.isMockLcu,
       lcuDiscoverySource: this.lcuCredentials?.source ?? (this.isMockLcu ? "mock" : null),

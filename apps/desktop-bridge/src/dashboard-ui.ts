@@ -19,6 +19,7 @@ export interface DesktopIntegrationSettings {
 
 export interface BridgeStatusSummary {
   bridgeName: string;
+  bridgeVersion?: string;
   lcuConnected: boolean;
   isMockLcu: boolean;
   lcuDiscoverySource: string | null;

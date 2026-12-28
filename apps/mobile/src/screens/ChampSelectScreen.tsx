@@ -26,14 +26,20 @@ import {
   Swords,
   X,
 } from "lucide-react";
-import type {
-  ChampionMetadata,
-  ChampionRole,
-  ChampSelectAction,
-  ChampSelectSwap,
-  ChampSelectTeamMember,
-  ChampSelectTimer,
-  ChatMessage,
+import {
+  computeDraftUnavailableChampions,
+  isLocalChampionLocked,
+  isMemberChampionLocked,
+  resolveActiveTurnGroup,
+  resolveLocalActiveChampSelectAction,
+  resolveLocalPlayerCellId,
+  type ChampionMetadata,
+  type ChampionRole,
+  type ChampSelectAction,
+  type ChampSelectSwap,
+  type ChampSelectTeamMember,
+  type ChampSelectTimer,
+  type ChatMessage,
 } from "@riftlink/shared";
 import { HEXTECH, RADIUS, TOUCH_TARGET } from "../theme/hextech";
 import { useRiftStore } from "../state/store";
@@ -469,22 +475,7 @@ export function ChampSelectScreen({
   // Robust localCellId resolution across numeric/string cellId & summoner fallback
   const localCellId = useMemo<number>(() => {
     if (!champSelect) return -1;
-    const rawCell = Number(champSelect.localPlayerCellId);
-    if (
-      Number.isFinite(rawCell) &&
-      champSelect.myTeam.some((m) => Number(m.cellId) === rawCell)
-    ) {
-      return rawCell;
-    }
-    if (summoner) {
-      const matched = champSelect.myTeam.find(
-        (m) =>
-          (summoner.puuid && m.puuid === summoner.puuid) ||
-          (summoner.summonerId && Number(m.summonerId) === Number(summoner.summonerId))
-      );
-      if (matched) return Number(matched.cellId);
-    }
-    return Number.isFinite(rawCell) ? rawCell : -1;
+    return resolveLocalPlayerCellId(champSelect, summoner);
   }, [champSelect, summoner]);
 
   const localMember = useMemo(
@@ -499,68 +490,24 @@ export function ChampSelectScreen({
   const isFinalization =
     champSelect?.timer.phase === "FINALIZATION" ||
     champSelect?.timer.phase === "GAME_STARTING";
-  const localChampionLocked = Boolean(
-    localMember && localMember.championId > 0
+  const localChampionLocked = useMemo(
+    () => (champSelect ? isLocalChampionLocked(champSelect, localCellId) : false),
+    [champSelect, localCellId]
   );
 
   // Active turn group: first uncompleted group in 2D actions array
-  const firstUncompletedGroup = useMemo<ChampSelectAction[] | null>(() => {
-    if (isPlanning || isFinalization) return null;
-    return (
-      actions2d.find(
-        (group) =>
-          Array.isArray(group) &&
-          group.some((a) => !a.completed && a.type !== "ten_bans_reveal")
-      ) ?? null
-    );
-  }, [actions2d, isPlanning, isFinalization]);
+  const firstUncompletedGroup = useMemo<ChampSelectAction[] | null>(
+    () => (champSelect ? resolveActiveTurnGroup(champSelect) : null),
+    [champSelect]
+  );
 
   const activeLocalAction = useMemo<ChampSelectAction | null>(() => {
     if (!champSelect) return null;
-    // 1. Explicit in-progress action owned by local player
-    const explicit = allActions.find(
-      (a) =>
-        Number(a.actorCellId) === localCellId &&
-        Boolean(a.isInProgress) &&
-        !a.completed &&
-        (a.type === "ban" || a.type === "pick")
-    );
-    if (explicit) return explicit;
-
-    // 2. Active turn group fallback (handles simultaneous pick pairs where LCU omits isInProgress)
-    if (firstUncompletedGroup) {
-      const inGroup = firstUncompletedGroup.find(
-        (a) =>
-          Number(a.actorCellId) === localCellId &&
-          !a.completed &&
-          (a.type === "ban" || a.type === "pick")
-      );
-      if (inGroup) return inGroup;
-    }
-
-    // 3. Blind Pick / Custom simultaneous picks when session.actions is empty
-    if (allActions.length === 0 && !localChampionLocked && !isFinalization) {
-      return {
-        id: 0,
-        actorCellId: localCellId,
-        championId: localMember?.championId ?? 0,
-        completed: false,
-        isAllyAction: true,
-        isInProgress: true,
-        type: "pick",
-      };
-    }
-
-    return null;
-  }, [
-    champSelect,
-    allActions,
-    localCellId,
-    firstUncompletedGroup,
-    localChampionLocked,
-    isFinalization,
-    localMember?.championId,
-  ]);
+    return resolveLocalActiveChampSelectAction(champSelect, {
+      localCellId,
+      allowPlanningPick: false,
+    });
+  }, [champSelect, localCellId]);
 
   const planningPickAction = useMemo(
     () =>
@@ -640,8 +587,24 @@ export function ChampSelectScreen({
     return activeBans > 2;
   }, [activeActionByCell]);
 
+  // Unavailable (banned / locked-picked) champions & ally hovers — never self-blocks uncompleted hovers
+  const { bannedIds, pickedIds, allyHoverIds } = useMemo(() => {
+    if (!champSelect) {
+      return {
+        bannedIds: new Set<number>(),
+        pickedIds: new Set<number>(),
+        allyHoverIds: new Set<number>(),
+      };
+    }
+    return computeDraftUnavailableChampions(
+      champSelect,
+      localCellId,
+      activeLocalAction
+    );
+  }, [champSelect, localCellId, activeLocalAction]);
+
   // Bans (5 Ally + 5 Enemy) with player attribution so users clearly see who banned whom
-  const { allyBanSlots, enemyBanSlots, bannedIds } = useMemo(() => {
+  const { allyBanSlots, enemyBanSlots } = useMemo(() => {
     interface AttributedBanSlot {
       slotIndex: number;
       championId: number;
@@ -670,7 +633,9 @@ export function ChampSelectScreen({
       }
     };
 
-    const bannedSet = new Set<number>();
+    const myTeamCells = new Set<number>(
+      (champSelect?.myTeam ?? []).map((m) => Number(m.cellId))
+    );
 
     const buildTeamBanSlots = (
       team: ChampSelectTeamMember[],
@@ -679,7 +644,7 @@ export function ChampSelectScreen({
     ): AttributedBanSlot[] => {
       const slots: AttributedBanSlot[] = Array.from({ length: 5 }, (_, idx) => {
         const member = team[idx];
-        const isMe = isAlly && member?.cellId === localCellId;
+        const isMe = isAlly && Number(member?.cellId) === localCellId;
         const posLabel = formatShortPosition(member?.assignedPosition);
         const rawName = (member?.gameName || member?.displayName || "").split("#")[0].trim();
         const bannerLabel = isMe
@@ -690,7 +655,7 @@ export function ChampSelectScreen({
         return {
           slotIndex: idx,
           championId: 0,
-          actorCellId: member?.cellId ?? null,
+          actorCellId: member ? Number(member.cellId) : null,
           bannerLabel,
           isInProgress: false,
         };
@@ -701,10 +666,13 @@ export function ChampSelectScreen({
       // 1. Attribute bans directly via actorCellId from actions
       for (const action of allActions) {
         if (action.type !== "ban") continue;
-        if (action.isAllyAction !== isAlly) continue;
-        const slot = slots.find((s) => s.actorCellId === action.actorCellId);
+        const actionIsAlly =
+          Boolean(action.isAllyAction) || myTeamCells.has(Number(action.actorCellId));
+        if (actionIsAlly !== isAlly) continue;
+        const slot = slots.find(
+          (s) => s.actorCellId === Number(action.actorCellId)
+        );
         if (action.completed && action.championId > 0) {
-          bannedSet.add(action.championId);
           if (slot && slot.championId === 0) {
             slot.championId = action.championId;
             placedChampIds.add(action.championId);
@@ -722,8 +690,7 @@ export function ChampSelectScreen({
 
       // 2. Fill any remaining unattributed bans from session.bans arrays
       for (const id of rawTeamBans) {
-        if (id <= 0) continue;
-        bannedSet.add(id);
+        if (id <= 0 || !bannedIds.has(id)) continue;
         if (placedChampIds.has(id)) continue;
         const open = slots.find((s) => s.championId === 0);
         if (open) {
@@ -749,51 +716,8 @@ export function ChampSelectScreen({
     return {
       allyBanSlots: allySlots,
       enemyBanSlots: enemySlots,
-      bannedIds: bannedSet,
     };
-  }, [champSelect, allActions, localCellId]);
-
-// Already picked champions & ally hover intentions
-  const { pickedIds, allyHoverIds } = useMemo(() => {
-    const picked = new Set<number>();
-    const hovers = new Set<number>();
-
-    if (champSelect) {
-      for (const member of [...champSelect.myTeam, ...champSelect.theirTeam]) {
-        const isLocalUncompleted =
-          Number(member.cellId) === localCellId &&
-          activeLocalAction !== null &&
-          !activeLocalAction.completed;
-        if (member.championId > 0 && !isLocalUncompleted) {
-          picked.add(member.championId);
-        }
-      }
-      for (const action of allActions) {
-        if (action.type === "pick" && action.completed && action.championId > 0) {
-          picked.add(action.championId);
-        }
-      }
-      for (const member of champSelect.myTeam) {
-        if (member.cellId === localCellId) continue;
-        if (member.championPickIntent > 0) {
-          hovers.add(member.championPickIntent);
-        }
-      }
-      for (const action of allActions) {
-        if (
-          action.isAllyAction &&
-          action.actorCellId !== localCellId &&
-          action.type === "pick" &&
-          !action.completed &&
-          action.championId > 0
-        ) {
-          hovers.add(action.championId);
-        }
-      }
-    }
-
-    return { pickedIds: picked, allyHoverIds: hovers };
-  }, [champSelect, allActions, localCellId, activeLocalAction]);
+  }, [champSelect, allActions, localCellId, bannedIds]);
 
   // Incoming swap request (state === "RECEIVED")
   const incomingSwap = useMemo<SwapOffer | null>(() => {
@@ -1012,7 +936,13 @@ export function ChampSelectScreen({
 
       const targetAction = activeLocalAction ?? planningPickAction;
       if (targetAction) {
-        void hoverChampion(targetAction.id, champId);
+        const actionType =
+          targetAction.type === "ban"
+            ? "ban"
+            : targetAction.type === "pick"
+              ? "pick"
+              : undefined;
+        void hoverChampion(targetAction.id, champId, actionType);
       }
     },
     [bannedIds, pickedIds, activeLocalAction, planningPickAction, hoverChampion]
@@ -1022,11 +952,18 @@ export function ChampSelectScreen({
     if (!activeLocalAction || effectiveSelectedChampId <= 0 || submittingCta) {
       return;
     }
+    const actionType =
+      activeLocalAction.type === "ban"
+        ? "ban"
+        : activeLocalAction.type === "pick"
+          ? "pick"
+          : undefined;
     setSubmittingCta(true);
     try {
       await completeChampSelectAction(
         activeLocalAction.id,
-        effectiveSelectedChampId
+        effectiveSelectedChampId,
+        actionType
       );
     } finally {
       setSubmittingCta(false);
@@ -1168,14 +1105,20 @@ export function ChampSelectScreen({
     // During simultaneous 10-ban phase, only highlight YOU subtly so 10 circles never glare at once
     const showTurnRing = isCellActive && (!isSimultaneousBanWave || isMe);
 
-    const lockedChampId = member.championId > 0 ? member.championId : 0;
+    const memberLocked = champSelect
+      ? isMemberChampionLocked(champSelect, Number(member.cellId))
+      : false;
+    const lockedChampId =
+      memberLocked && member.championId > 0 ? member.championId : 0;
     const hoveredChampId =
       lockedChampId === 0
-        ? member.championPickIntent > 0
-          ? member.championPickIntent
-          : cellActiveAction?.type === "pick" && cellActiveAction.championId > 0
-            ? cellActiveAction.championId
-            : 0
+        ? member.championId > 0
+          ? member.championId
+          : member.championPickIntent > 0
+            ? member.championPickIntent
+            : cellActiveAction?.type === "pick" && cellActiveAction.championId > 0
+              ? cellActiveAction.championId
+              : 0
         : 0;
     const displayChampId = lockedChampId || hoveredChampId;
     const champMeta =

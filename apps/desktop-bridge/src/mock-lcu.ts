@@ -54,6 +54,14 @@ export interface MockLcuServerOptions {
   autoProgressTimers?: boolean;
   matchmakingPopDelayMs?: number;
   strictPracticeToolSpectatorPolicy?: boolean;
+  /** Reject POST /actions/{id}/complete if a JSON body or Content-Type header is sent */
+  rejectNonEmptyCompletePost?: boolean;
+  /** Return 500 on POST /actions/{id}/complete to test PATCH fallback strategies */
+  failCompletePostEndpoint?: boolean;
+  /** Require full LolChampSelectChampSelectAction struct on PATCH { completed: true } */
+  requireFullActionStructOnPatch?: boolean;
+  /** Return 204 on lock/ban mutations without marking completed=true (tests strict verification gate) */
+  ignoreCompleteMutations?: boolean;
 }
 
 export interface MockLcuStartResult extends LcuCredentials {
@@ -69,6 +77,9 @@ export interface EnterChampSelectOptions {
   aram?: boolean;
   isAram?: boolean;
   localPosition?: string;
+  zeroIndexedActions?: boolean;
+  localPlayerCellId?: number;
+  practiceTool?: boolean;
 }
 
 interface TlsCertificatePair {
@@ -743,6 +754,10 @@ export class MockLcuServer {
   private readonly matchmakingPopDelayMs: number;
   private readonly customLockfileDir?: string;
   private readonly strictPracticeToolSpectatorPolicy: boolean;
+  private readonly rejectNonEmptyCompletePost: boolean;
+  private readonly failCompletePostEndpoint: boolean;
+  private readonly requireFullActionStructOnPatch: boolean;
+  private readonly ignoreCompleteMutations: boolean;
 
   private server: https.Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -801,6 +816,14 @@ export class MockLcuServer {
     this.strictPracticeToolSpectatorPolicy = Boolean(
       options.strictPracticeToolSpectatorPolicy
     );
+    this.rejectNonEmptyCompletePost = Boolean(
+      options.rejectNonEmptyCompletePost
+    );
+    this.failCompletePostEndpoint = Boolean(options.failCompletePostEndpoint);
+    this.requireFullActionStructOnPatch = Boolean(
+      options.requireFullActionStructOnPatch
+    );
+    this.ignoreCompleteMutations = Boolean(options.ignoreCompleteMutations);
 
     this.summoner = {
       summonerId: 1001,
@@ -1452,7 +1475,67 @@ export class MockLcuServer {
     this.readyCheck = null;
     this.searchState = null;
 
-    if (isAram) {
+    if (opts.practiceTool) {
+      const myTeam: ChampSelectTeamMember[] = [
+        {
+          cellId: 0,
+          team: 1,
+          summonerId: this.summoner.summonerId,
+          puuid: this.summoner.puuid,
+          gameName: this.summoner.gameName,
+          tagLine: this.summoner.tagLine,
+          displayName: this.summoner.displayName,
+          assignedPosition: "",
+          championId: 0,
+          championPickIntent: 0,
+          selectedSkinId: 0,
+          spell1Id: 4,
+          spell2Id: 14,
+          wardSkinId: equippedWard,
+          nameVisibilityType: "VISIBLE",
+        },
+      ];
+      const actions: ChampSelectAction[][] = [
+        [
+          {
+            id: 0,
+            actorCellId: 0,
+            championId: 0,
+            completed: false,
+            isAllyAction: true,
+            isInProgress: true,
+            type: "pick",
+          },
+        ],
+      ];
+      this.champSelect = {
+        gameId,
+        localPlayerCellId: 0,
+        timer: {
+          adjustedTimeLeftInPhase: 60_000,
+          internalNowInEpochMs: Date.now(),
+          isInfinite: false,
+          phase: "BAN_PICK",
+          totalTimeInPhase: 60_000,
+        },
+        actions,
+        myTeam,
+        theirTeam: [],
+        bans: { myTeamBans: [], theirTeamBans: [], numBans: 0 },
+        chatDetails: { multiUserChatId: mucId },
+        trades: [],
+        pickOrderSwaps: [],
+        positionSwaps: [],
+        benchEnabled: false,
+        benchChampions: [],
+        rerollsRemaining: 0,
+        allowSkinSelection: true,
+        allowRerolling: false,
+        hasSimultaneousBans: false,
+        hasSimultaneousPicks: true,
+      };
+      this.skinCarousel = [];
+    } else if (isAram) {
       const myTeam: ChampSelectTeamMember[] = [
         {
           cellId: 0,
@@ -1765,74 +1848,159 @@ export class MockLcuServer {
         },
       ];
 
-      // Action 101: local player's active BAN
-      // Action 201: local player's upcoming PICK (unlocked when ban 101 completes)
-      const actions: ChampSelectAction[][] = [
-        [
-          {
-            id: 100,
-            actorCellId: 1,
-            championId: 238, // Zed already banned
-            completed: true,
-            isAllyAction: true,
-            isInProgress: false,
-            type: "ban",
-          },
-          {
-            id: 101,
-            actorCellId: 2,
-            championId: 0,
-            completed: false,
-            isAllyAction: true,
-            isInProgress: true,
-            type: "ban",
-          },
-          {
-            id: 102,
-            actorCellId: 5,
-            championId: 157, // Yasuo already banned by enemy
-            completed: true,
-            isAllyAction: false,
-            isInProgress: false,
-            type: "ban",
-          },
-        ],
-        [
-          {
-            id: 200,
-            actorCellId: 1,
-            championId: 64,
-            completed: true,
-            isAllyAction: true,
-            isInProgress: false,
-            type: "pick",
-          },
-          {
-            id: 202,
-            actorCellId: 5,
-            championId: 266, // Aatrox already picked by enemy
-            completed: true,
-            isAllyAction: false,
-            isInProgress: false,
-            type: "pick",
-          },
-        ],
-        [
-          {
-            id: 201,
-            actorCellId: 2,
-            championId: 0,
-            completed: false,
-            isAllyAction: true,
-            isInProgress: false,
-            type: "pick",
-          },
-        ],
-      ];
+      const zeroIndexed = Boolean(opts.zeroIndexedActions);
+      const localCell =
+        opts.localPlayerCellId !== undefined
+          ? opts.localPlayerCellId
+          : zeroIndexed
+            ? 0
+            : 2;
+
+      // Default: Action 101 (ban) -> Action 201 (pick) for local cell 2
+      // Zero-indexed mode: Action 0 (ban) -> Action 10 (pick) for local cell 0 (mirrors real LCU!)
+      if (zeroIndexed) {
+        // Place local summoner at cell 0 so localPlayerCellId=0 matches myTeam[0]
+        const cell0 = myTeam[0];
+        const cell2 = myTeam[2];
+        myTeam[0] = {
+          ...cell2,
+          cellId: 0,
+          assignedPosition: allyPositions[0],
+        };
+        myTeam[2] = {
+          ...cell0,
+          cellId: 2,
+          assignedPosition: allyPositions[2],
+        };
+      }
+
+      const actions: ChampSelectAction[][] = zeroIndexed
+        ? [
+            [
+              {
+                id: 0,
+                actorCellId: localCell,
+                championId: 0,
+                completed: false,
+                isAllyAction: true,
+                isInProgress: true,
+                type: "ban",
+              },
+              {
+                id: 1,
+                actorCellId: 1,
+                championId: 238, // Zed already banned
+                completed: true,
+                isAllyAction: true,
+                isInProgress: false,
+                type: "ban",
+              },
+              {
+                id: 2,
+                actorCellId: 5,
+                championId: 157, // Yasuo already banned by enemy
+                completed: true,
+                isAllyAction: false,
+                isInProgress: false,
+                type: "ban",
+              },
+            ],
+            [
+              {
+                id: 10,
+                actorCellId: localCell,
+                championId: 0,
+                completed: false,
+                isAllyAction: true,
+                isInProgress: false,
+                type: "pick",
+              },
+              {
+                id: 11,
+                actorCellId: 1,
+                championId: 64,
+                completed: true,
+                isAllyAction: true,
+                isInProgress: false,
+                type: "pick",
+              },
+              {
+                id: 12,
+                actorCellId: 5,
+                championId: 266, // Aatrox already picked by enemy
+                completed: true,
+                isAllyAction: false,
+                isInProgress: false,
+                type: "pick",
+              },
+            ],
+          ]
+        : [
+            [
+              {
+                id: 100,
+                actorCellId: 1,
+                championId: 238, // Zed already banned
+                completed: true,
+                isAllyAction: true,
+                isInProgress: false,
+                type: "ban",
+              },
+              {
+                id: 101,
+                actorCellId: 2,
+                championId: 0,
+                completed: false,
+                isAllyAction: true,
+                isInProgress: true,
+                type: "ban",
+              },
+              {
+                id: 102,
+                actorCellId: 5,
+                championId: 157, // Yasuo already banned by enemy
+                completed: true,
+                isAllyAction: false,
+                isInProgress: false,
+                type: "ban",
+              },
+            ],
+            [
+              {
+                id: 200,
+                actorCellId: 1,
+                championId: 64,
+                completed: true,
+                isAllyAction: true,
+                isInProgress: false,
+                type: "pick",
+              },
+              {
+                id: 202,
+                actorCellId: 5,
+                championId: 266, // Aatrox already picked by enemy
+                completed: true,
+                isAllyAction: false,
+                isInProgress: false,
+                type: "pick",
+              },
+            ],
+            [
+              {
+                id: 201,
+                actorCellId: 2,
+                championId: 0,
+                completed: false,
+                isAllyAction: true,
+                isInProgress: false,
+                type: "pick",
+              },
+            ],
+          ];
 
       this.champSelect = {
         gameId,
-        localPlayerCellId: 2,
+        localPlayerCellId: localCell,
         timer: {
           adjustedTimeLeftInPhase: 28_000,
           internalNowInEpochMs: Date.now(),
@@ -2216,8 +2384,15 @@ export class MockLcuServer {
         this.champSelect.bans.myTeamBans.push(action.championId);
       }
 
-      // Unlock local player's pick action (id 201) automatically
-      const pickAction = this.findActionById(201);
+      // Unlock local player's next uncompleted pick action automatically
+      const pickAction = this.champSelect.actions
+        .flat()
+        .find(
+          (a) =>
+            a.actorCellId === action.actorCellId &&
+            a.type === "pick" &&
+            !a.completed
+        );
       if (pickAction && !pickAction.completed) {
         pickAction.isInProgress = true;
       }
@@ -3365,7 +3540,24 @@ export class MockLcuServer {
         const payload = (body as {
           championId?: number;
           completed?: boolean;
+          actorCellId?: number;
+          type?: string;
+          id?: number;
         }) ?? {};
+        if (
+          this.requireFullActionStructOnPatch &&
+          payload.completed === true &&
+          (payload.actorCellId === undefined ||
+            typeof payload.type !== "string" ||
+            payload.id === undefined)
+        ) {
+          this.sendError(
+            res,
+            400,
+            "Full LolChampSelectChampSelectAction struct required"
+          );
+          return;
+        }
         if (typeof payload.championId === "number") {
           action.championId = payload.championId;
           if (action.type === "pick") {
@@ -3374,11 +3566,18 @@ export class MockLcuServer {
             );
             if (member) {
               member.championPickIntent = payload.championId;
+              // Real LCU immediately sets member.championId on hover during an active pick turn
+              // while action.completed is still false.
+              if (action.isInProgress && !action.completed) {
+                member.championId = payload.championId;
+              }
             }
           }
         }
         if (payload.completed === true) {
-          this.completeActionInternal(action);
+          if (!this.ignoreCompleteMutations) {
+            this.completeActionInternal(action);
+          }
         } else {
           this.broadcastEvent(
             "/lol-champ-select/v1/session",
@@ -3399,6 +3598,21 @@ export class MockLcuServer {
           this.sendError(res, 404, "Not in champion select");
           return;
         }
+        if (this.failCompletePostEndpoint) {
+          this.sendError(res, 500, "Complete endpoint disabled in strict mock");
+          return;
+        }
+        if (
+          this.rejectNonEmptyCompletePost &&
+          (body !== undefined || req.headers["content-type"] !== undefined)
+        ) {
+          this.sendError(
+            res,
+            400,
+            "POST /complete expects an empty body with no Content-Type"
+          );
+          return;
+        }
         const actionId = Number.parseInt(completeActionMatch[1], 10);
         const action = this.findActionById(actionId);
         if (!action) {
@@ -3409,7 +3623,9 @@ export class MockLcuServer {
           this.sendError(res, 400, "No champion hovered for action");
           return;
         }
-        this.completeActionInternal(action);
+        if (!this.ignoreCompleteMutations) {
+          this.completeActionInternal(action);
+        }
         this.sendJson(res, 204);
         return;
       }
